@@ -1,0 +1,154 @@
+import logging; logging.basicConfig(level=logging.INFO)
+"""Ordered fallback chain of free HF Space enhancers. Each link: fn(src_path)->out_path. GPU links share one ZeroGPU quota."""
+import os, time, logging
+from PIL import Image
+from gradio_client import Client, handle_file
+
+TOK = os.environ.get("HF_TOKEN")
+_clients = {}
+def cl(space):
+    if space not in _clients: _clients[space] = Client(space, verbose=False, token=TOK)
+    return _clients[space]
+def drop(space): _clients.pop(space, None)
+
+def cap(src, m):
+    im = Image.open(src).convert("RGB"); w, h = im.size
+    if max(w, h) > m:
+        s = m / max(w, h); im = im.resize((int(w*s), int(h*s)), Image.LANCZOS)
+    p = src + f".c{m}.jpg"; im.save(p, quality=97); return p
+
+def pick(r):
+    if isinstance(r, (list, tuple)): r = r[-1] if len(r) > 1 and not isinstance(r[0], (list, tuple)) and False else r[0]
+    if isinstance(r, dict): r = r.get("path") or r.get("image")
+    return r
+
+def l_codeformer(src):
+    r = cl("sczhou/CodeFormer").predict(handle_file(src), True, True, True, 4, 0.7, api_name="/inference")
+    return r[0] if isinstance(r[0], str) else r[0]["path"]
+
+def l_finegrain(src):
+    s = cap(src, 1024)
+    r = cl("finegrain/finegrain-image-enhancer").predict(handle_file(s), "masterpiece, best quality, highres, sharp detailed photo",
+        "worst quality, low quality, normal quality, blurry", 42, 2, 0.6, 1.0, 6, 112, 144, 0.35, 18, "DDIM", api_name="/process")
+    return r[1] if isinstance(r, (list, tuple)) else r
+
+def l_phips(src):
+    s = cap(src, 1024)
+    r = cl("Phips/Upscaler").predict(handle_file(s), "4xRealWebPhoto_v4_dat2", api_name="/upscale_image")
+    return r[1]
+
+def l_realesrgan(src):
+    s = cap(src, 1280)
+    return cl("Nick088/Real-ESRGAN_Pytorch").predict(handle_file(s), "4", api_name="/predict")
+
+def _combo(space, face, up, m):
+    def f(src):
+        s = cap(src, m)
+        r = cl(space).predict([{"image": handle_file(s)}], face, up, 4, "retinaface_resnet50", 10, False, False, True, api_name="/inference")
+        for it in r[0]:
+            p = it["image"] if isinstance(it, dict) else it
+            if isinstance(p, dict): p = p.get("path")
+            if p and not any(k in os.path.basename(p) for k in ("_cropped_faces", "_restored_faces", "_cmp")): return p
+        raise RuntimeError("no output")
+    return f
+
+def l_leonel(src):
+    r = cl("leonelhs/CodeFormer").predict(handle_file(cap(src, 800)), api_name="/predict")
+    p = r[1] if isinstance(r, (list, tuple)) else r
+    return p["path"] if isinstance(p, dict) else p
+
+# (name, space, gpu?, fn)  ordered best-first
+CHAIN = [
+    ("CodeFormer GPU (faces+bg x4)", "sczhou/CodeFormer", True, l_codeformer),
+    ("Finegrain diffusion enhancer GPU", "finegrain/finegrain-image-enhancer", True, l_finegrain),
+    ("Phips DAT photo upscaler GPU", "Phips/Upscaler", True, l_phips),
+    ("Real-ESRGAN x4 GPU", "Nick088/Real-ESRGAN_Pytorch", True, l_realesrgan),
+    ("CodeFormer+RealESRGAN CPU", "avans06/Image_Face_Upscale_Restoration-GFPGAN-RestoreFormer-CodeFormer-GPEN", False,
+        _combo("avans06/Image_Face_Upscale_Restoration-GFPGAN-RestoreFormer-CodeFormer-GPEN", "CodeFormer.pth", "SRVGG, realesr-general-x4v3.pth", 700)),
+    ("GFPGAN1.4+RealESRGAN CPU (mirror)", "kiracat/Image_Face_Upscale_Restoration-GFPGAN-RestoreFormer-CodeFormer-GPEN-SERVER-2", False,
+        _combo("kiracat/Image_Face_Upscale_Restoration-GFPGAN-RestoreFormer-CodeFormer-GPEN-SERVER-2", "GFPGANv1.4.pth", "SRVGG, realesr-general-x4v3.pth", 700)),
+    ("CodeFormer faces CPU", "leonelhs/CodeFormer", False, l_leonel),
+]
+_cool = {"gpu": 0.0}
+
+def run_chain(src, only=None):
+    """Returns (out_path, link_name, notes). Tries links in order; GPU links skipped for 10 min after a quota error."""
+    errs = []
+    for name, space, gpu, fn in CHAIN:
+        if only and only not in name: continue
+        if gpu and time.time() < _cool["gpu"]:
+            errs.append(f"{name}: skipped (quota cooldown)"); continue
+        t = time.time()
+        try:
+            out = fn(src)
+            if not out or not os.path.exists(out): raise RuntimeError("empty output")
+            logging.info("CHAIN ok %s %.1fs", name, time.time() - t)
+            return out, name, errs
+        except Exception as e:
+            m = str(e); drop(space)
+            logging.warning("CHAIN fail %s %.1fs: %s", name, time.time() - t, m[:160])
+            errs.append(f"{name}: {m[:80]}")
+            if gpu and ("quota" in m.lower() or "zerogpu" in m.lower()):
+                _cool["gpu"] = time.time() + 600
+    raise RuntimeError("all links failed: " + " | ".join(errs))
+
+import asyncio, tempfile, secrets, urllib.request
+from telegram import Update
+from telegram.ext import ApplicationBuilder, MessageHandler, CommandHandler, ContextTypes, filters
+LOCK = asyncio.Semaphore(2)
+
+async def start(u: Update, c: ContextTypes.DEFAULT_TYPE):
+    await u.message.reply_text("أهلاً! أرسل صورة (الأفضل كملف 'بدون ضغط') وأرجعها لك بجودة أعلى مع ترميم الوجوه.\nSend a photo and I'll enhance it and restore faces.")
+
+async def handle(u: Update, c: ContextTypes.DEFAULT_TYPE):
+    m = u.message
+    f = m.photo[-1] if m.photo else m.document
+    wait = await m.reply_text("⏳ جاري التحسين...")
+    async with LOCK:
+        with tempfile.TemporaryDirectory() as d:
+            src = f"{d}/in.jpg"
+            try:
+                await (await c.bot.get_file(f.file_id)).download_to_drive(src)
+                Image.open(src).convert("RGB").save(src, quality=97)
+                out, name, errs = await asyncio.to_thread(run_chain, src)
+                if not any(n == name and g for n, _, g, _ in CHAIN):
+                    await m.reply_text('ℹ️ الخدمة السريعة مشغولة، استخدمت المسار الأبطأ (بحجم أصغر).')
+                prev = f"{d}/prev.jpg"
+                im = Image.open(out).convert("RGB"); w, h = im.size
+                s = min(1, 2560 / max(w, h)); im.resize((int(w*s), int(h*s))).save(prev, quality=92)
+                await m.reply_photo(open(prev, "rb"), caption=f"✅ {w}x{h}")
+                await m.reply_document(open(out, "rb"), filename="enhanced.png", caption="الملف الكامل بأعلى جودة")
+            except Exception:
+                logging.exception("fail")
+                await m.reply_text("❌ تعذر التحسين الآن (ضغط على الخدمة). جرب بعد دقيقة.")
+            finally:
+                try: await wait.delete()
+                except Exception: pass
+
+def probe():
+    """One-time startup check of every GPU link on a public sample face; results go to the log."""
+    try:
+        p = "/tmp/probe.jpg"
+        urllib.request.urlretrieve("https://raw.githubusercontent.com/sczhou/CodeFormer/master/inputs/whole_imgs/00.jpg", p)
+    except Exception as e:
+        logging.warning("PROBE no sample: %s", e); return
+    for n, sp, gpu, fn in CHAIN:
+        t = time.time()
+        try:
+            o = fn(p); logging.info("PROBE OK %s %.1fs size=%s", n, time.time()-t, Image.open(o).size)
+        except Exception as e:
+            logging.warning("PROBE FAIL %s %.1fs %s", n, time.time()-t, str(e)[:120]); drop(sp)
+            if gpu and ("quota" in str(e).lower() or "zerogpu" in str(e).lower()): break
+        if not gpu: break
+
+def main():
+    import threading
+    if os.environ.get("PROBE", "1") == "1": threading.Thread(target=probe, daemon=True).start()
+    app = (ApplicationBuilder().token(os.environ["BOT_TOKEN"]).connect_timeout(30).read_timeout(60).write_timeout(120).pool_timeout(30)
+           .get_updates_connect_timeout(30).get_updates_read_timeout(60).build())
+    async def on_err(u, c): logging.warning('handler error: %s', c.error)
+    app.add_error_handler(on_err)
+    app.add_handler(CommandHandler("start", start))
+    app.add_handler(MessageHandler(filters.PHOTO | filters.Document.IMAGE, handle))
+    app.run_polling(drop_pending_updates=False, bootstrap_retries=-1)
+if __name__ == "__main__": main()
