@@ -4,12 +4,36 @@ from PIL import Image, ImageChops, ImageFilter, ImageEnhance
 def _rng(ch, lo, hi):
     return ch.point(lambda v: 255 if lo <= v <= hi else 0)
 
+def _keep_big(m, frac=0.12):
+    w, h = m.size; px = m.load(); lab = {}; comps = []
+    for y0 in range(h):
+        for x0 in range(w):
+            if px[x0, y0] > 127 and (x0, y0) not in lab:
+                st = [(x0, y0)]; lab[(x0, y0)] = len(comps); pts = []
+                while st:
+                    x, y = st.pop(); pts.append((x, y))
+                    for dx, dy in ((1,0),(-1,0),(0,1),(0,-1)):
+                        n = (x+dx, y+dy)
+                        if 0 <= n[0] < w and 0 <= n[1] < h and px[n] > 127 and n not in lab:
+                            lab[n] = len(comps); st.append(n)
+                comps.append(pts)
+    out = Image.new("L", m.size, 0)
+    if not comps: return out
+    big = max(len(c) for c in comps); o = out.load()
+    for c in comps:
+        if len(c) >= big * frac:
+            for p in c: o[p] = 255
+    return out
+
 def skin_mask(im):
-    """Soft mask of skin-tone pixels (YCbCr rule), cleaned and feathered. PIL only."""
+    """Soft mask of ALL skin regions (YCbCr rule), specks dropped, feathered. PIL only."""
     small = im.copy(); small.thumbnail((900, 900))
     y, cb, cr = small.convert("YCbCr").split()
-    m = ImageChops.multiply(ImageChops.multiply(_rng(cb, 85, 128), _rng(cr, 134, 168)), _rng(y, 70, 235))
-    m = m.filter(ImageFilter.MedianFilter(5)).filter(ImageFilter.MinFilter(9)).filter(ImageFilter.MaxFilter(9)).filter(ImageFilter.MaxFilter(3)).filter(ImageFilter.GaussianBlur(5))
+    m = ImageChops.multiply(ImageChops.multiply(_rng(cb, 80, 130), _rng(cr, 132, 172)), _rng(y, 40, 240))
+    m = m.filter(ImageFilter.MedianFilter(5)).filter(ImageFilter.MinFilter(5)).filter(ImageFilter.MaxFilter(5))
+    t = m.copy(); t.thumbnail((200, 200))
+    t = _keep_big(t).resize(m.size, Image.NEAREST).filter(ImageFilter.MaxFilter(9))
+    m = ImageChops.multiply(m.filter(ImageFilter.MaxFilter(7)), t).filter(ImageFilter.GaussianBlur(4))
     return m.resize(im.size, Image.BILINEAR)
 
 def prettify(im, strength=1.0):
@@ -18,9 +42,9 @@ def prettify(im, strength=1.0):
     mask = skin_mask(im)
     mask = mask.point(lambda v: int(v * strength))
     y, cb, cr = im.convert("YCbCr").split()
-    g = 0.82  # lift midtones
+    g = 0.68  # lift midtones
     y2 = y.point(lambda v: int(255 * ((v / 255.0) ** g)))
-    cr2 = cr.point(lambda v: int(128 + (v - 128) * 0.92))   # tone down redness a bit
+    cr2 = cr.point(lambda v: int(128 + (v - 128) * 0.85))   # tone down redness a bit
     cb2 = cb.point(lambda v: int(128 + (v - 128) * 1.0))
     adj = Image.merge("YCbCr", (y2, cb2, cr2)).convert("RGB")
     return Image.composite(adj, im, mask)
