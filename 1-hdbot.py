@@ -57,7 +57,7 @@ def _lum_detail(img, r):
     y = img.convert("L"); b = y.filter(ImageFilter.GaussianBlur(r))
     return y, b
 
-def prettify(im, orig=None, strength=1.0, gamma=0.72, tex=0.35, smooth=0.55):
+def prettify(im, orig=None, strength=1.0, gamma=0.64, tex=0.22, smooth=0.85):
     """Natural fair, even skin: tonal base lift + gentle smoothing + real detail blended back, skin only.
     No geometry change, no generative model."""
     im = im.convert("RGB"); W, H = im.size
@@ -69,7 +69,7 @@ def prettify(im, orig=None, strength=1.0, gamma=0.72, tex=0.35, smooth=0.55):
     delta = ImageChops.subtract(lifted, base, 1, 128)
     delta = Image.composite(delta, Image.new("L", im.size, 128), mask)
     y2 = ImageChops.add(y, delta, 1, -128)
-    sm = y2.filter(ImageFilter.GaussianBlur(max(1.2, W / 700)))                # even out blotches / noise
+    sm = y2.filter(ImageFilter.GaussianBlur(max(1.5, W / 420)))                # even out blotches / noise
     ym = Image.composite(Image.blend(y2, sm, smooth), y2, mask)
     if orig is not None and tex > 0:
         o = orig.convert("L").resize(im.size, Image.LANCZOS)
@@ -205,7 +205,7 @@ async def handle(u: Update, c: ContextTypes.DEFAULT_TYPE):
                 prev = f"{d}/prev.jpg"
                 im = Image.open(out).convert("RGB")
                 try:
-                    im = prettify(im, Image.open(src)); logging.info("SKIN v3 applied (skin-only, texture kept)")
+                    im = prettify(im, Image.open(src)); logging.info("SKIN v4 applied (skin-only, smoother+fairer)")
                 except Exception: logging.exception("skin fail")
                 out = f"{d}/final.png"; im.save(out); w, h = im.size
                 s = min(1, 2560 / max(w, h)); im.resize((int(w*s), int(h*s))).save(prev, quality=92)
