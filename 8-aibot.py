@@ -1,0 +1,399 @@
+# AIBOT_VER=8
+import os, io, re, json, time, base64, random, logging, asyncio, threading, urllib.request, urllib.parse, urllib.error
+from telegram import Update
+from telegram.ext import ApplicationBuilder, MessageHandler, CommandHandler, ContextTypes, filters
+logging.basicConfig(level=logging.INFO)
+TOKEN = os.environ["AI_BOT_TOKEN"]
+KEY = os.environ.get("POLLINATIONS_KEY", "").strip()
+GEN_TXT = "https://gen.pollinations.ai/v1/chat/completions"
+GEN_IMG = "https://gen.pollinations.ai/image/"
+ANON_TXT = "https://text.pollinations.ai/openai"
+ANON_IMG = "https://image.pollinations.ai/prompt/"
+UA = {"User-Agent": "curl/8.5.0"}
+# ordered chain, strongest first; every one is not paid-only on Pollinations
+CHAIN = [m.strip() for m in os.environ.get("CHAT_CHAIN",
+    "moonshotai/kimi-k3.1-pro,deepseek/deepseek-v4.1-flash,z-ai/glm-5.3,nvidia/nemotron-3-ultra,openai/gpt-oss-20b").split(",") if m.strip()]
+IMG_CHAIN = [m.strip() for m in os.environ.get("IMG_CHAIN",
+    "black-forest-labs/flux.1.1-pro,tongyi-mai/z-image-turbo").split(",") if m.strip()]
+CHEAP = ["deepseek/deepseek-v4.1-flash", "z-ai/glm-5.3", "openai/gpt-oss-20b"]
+COOL = {}
+def cool(m, secs): COOL[m] = time.time() + secs
+def cooling(m): return COOL.get(m, 0) > time.time()
+SYS = ("You are a friendly, smart assistant. Reply in the same language and dialect as the user (Iraqi Arabic if they write Iraqi). "
+       "Be clear and concise. You remember the user across conversations: use the 'Known about the user' notes below when relevant.")
+_lock_anon = threading.Lock(); _last_anon = [0.0]
+
+# ---------- persistent memory ----------
+DATA = os.environ.get("DATA_DIR", "./data"); os.makedirs(DATA, exist_ok=True)
+MEMF = os.path.join(DATA, "mem.json")
+GH_TOKEN = os.environ.get("GH_MEM_TOKEN", "").strip(); GH_REPO = os.environ.get("GH_MEM_REPO", "").strip()
+MEM = {}; _dirty = [False]; _mlock = threading.Lock()
+
+def _gh(method, path, body=None):
+    req = urllib.request.Request("https://api.github.com/repos/%s/contents/%s" % (GH_REPO, path),
+        data=json.dumps(body).encode() if body else None, method=method,
+        headers={"Authorization": "Bearer " + GH_TOKEN, "Accept": "application/vnd.github+json", "User-Agent": "aibot"})
+    with urllib.request.urlopen(req, timeout=30) as r: return json.loads(r.read())
+
+_sha = [None]
+def mem_load():
+    global MEM
+    try:
+        if GH_TOKEN and GH_REPO:
+            r = _gh("GET", "mem.json"); _sha[0] = r["sha"]
+            MEM = json.loads(base64.b64decode(r["content"]).decode()); logging.info("MEM loaded from github: %d users", len(MEM)); return
+    except Exception as e: logging.warning("MEM github load fail %s", e)
+    try:
+        MEM = json.load(open(MEMF)); logging.info("MEM loaded from disk: %d users", len(MEM))
+    except Exception: MEM = {}; logging.info("MEM empty start")
+
+def mem_flush():
+    with _mlock:
+        if not _dirty[0]: return
+        _dirty[0] = False; data = json.dumps(MEM, ensure_ascii=False)
+    try:
+        open(MEMF + ".tmp", "w").write(data); os.replace(MEMF + ".tmp", MEMF)
+    except Exception as e: logging.warning("MEM disk write fail %s", e)
+    if GH_TOKEN and GH_REPO:
+        try:
+            b = {"message": "mem", "content": base64.b64encode(data.encode()).decode()}
+            if _sha[0]: b["sha"] = _sha[0]
+            _sha[0] = _gh("PUT", "mem.json", b)["content"]["sha"]; logging.info("MEM pushed to github")
+        except Exception as e:
+            logging.warning("MEM github push fail %s", e); _dirty[0] = True; _sha[0] = None
+            try: _sha[0] = _gh("GET", "mem.json")["sha"]
+            except Exception: pass
+
+def mem_loop():
+    while True:
+        time.sleep(20); mem_flush()
+
+def user_mem(cid):
+    with _mlock: return MEM.setdefault(str(cid), {"facts": "", "hist": []})
+
+def touch(): _dirty[0] = True
+
+# ---------- HTTP ----------
+def _req(url, payload, key):
+    h = dict(UA)
+    if payload is not None: h["Content-Type"] = "application/json"
+    if key: h["Authorization"] = "Bearer " + key
+    return urllib.request.Request(url, data=json.dumps(payload).encode() if payload is not None else None, headers=h)
+
+def _open(url, payload, key, timeout, anon, tries=3):
+    """key calls: fail fast on 402/4xx, retry 5xx/429 briefly. anon: 1 req/45s, retry 402/503."""
+    last = None
+    for a in range(tries):
+        if anon:
+            with _lock_anon:
+                w = _last_anon[0] + 46 - time.time()
+                if w > 0: time.sleep(w)
+                try:
+                    with urllib.request.urlopen(_req(url, payload, None), timeout=timeout) as r:
+                        d = r.read(); ct = r.headers.get("Content-Type") or ""
+                    _last_anon[0] = time.time(); return d, ct
+                except urllib.error.HTTPError as e:
+                    _last_anon[0] = time.time(); last = e; logging.warning("anon HTTP %s", e.code)
+                    if e.code not in (402, 429, 503): raise
+                except Exception as e: _last_anon[0] = time.time(); last = e
+        else:
+            try:
+                with urllib.request.urlopen(_req(url, payload, key), timeout=timeout) as r:
+                    return r.read(), (r.headers.get("Content-Type") or "")
+            except urllib.error.HTTPError as e:
+                last = e; logging.warning("key HTTP %s %s %s", e.code, url.split("?")[0][-30:], e.read()[:200].decode("utf-8","ignore").replace("\n"," "))
+                if e.code in (429, 502, 503, 504): time.sleep(2); continue
+                raise
+            except Exception as e: last = e; time.sleep(1)
+    raise last
+
+def llm(messages, model, timeout=75, max_tokens=None):
+    """one model call. model None = anonymous Pollinations."""
+    p = {"messages": messages}
+    if max_tokens: p["max_tokens"] = max_tokens
+    if model is None:
+        p["model"] = "openai-fast"; d, _ = _open(ANON_TXT, p, None, 60, True)
+    else:
+        p["model"] = model; d, _ = _open(GEN_TXT, p, KEY, timeout, False)
+    a = json.loads(d)["choices"][0]["message"]["content"].strip()
+    if a.startswith("This key only") or (len(a) < 1500 and re.search(r"quest balance|only spends|insufficient|out of credit|pollen balance", a, re.I)):
+        raise RuntimeError("balance message: " + a[:120])
+    return a
+
+def llm_chain(messages, timeout=75, models=None):
+    if KEY:
+        for m in (models or CHAIN):
+            if cooling(m): continue
+            try:
+                a = llm(messages, m, timeout)
+                if a: logging.info("CHAT via %s", m); return a, m
+            except Exception as e:
+                logging.warning("MODEL fail %s: %s", m, str(e)[:160])
+                cool(m, 1200 if ("balance" in str(e) or "402" in str(e)) else 180)
+    a = llm(messages, None); logging.info("CHAT via anonymous"); return a, "anonymous"
+
+def has_ar(t): return bool(re.search(r"[\u0600-\u06FF]", t))
+TEXTY = re.compile(r"(?:كتاب|اكتب|مكتوب|نص|عبار|جمل|بوستر|شعار|لوغو|logo|poster|text|caption|quote|banner|flyer|اسم)", re.I)
+
+NOTXT = ", clean illustration, photographic artwork, no text, no letters, no words, no watermark, no user interface, not a screenshot"
+
+def img_prompt(p):
+    """translate to a clean English visual prompt; strip embedded text requests."""
+    textish = bool(TEXTY.search(p)) or ('"' in p) or ("«" in p)
+    try:
+        sysm = ("Turn the user's image request into one detailed English prompt for an image generator "
+                "(subject, style, lighting, composition). Output only the prompt. "
+                + ("The image must contain NO text, letters or words. " if textish else ""))
+        out = llm_chain([{"role": "system", "content": sysm}, {"role": "user", "content": p}], 45, CHEAP)[0]
+        if re.search(r"balance|quest|pollen|credit|\$\d", out, re.I) or len(out) < 8: raise RuntimeError("bad prompt")
+        return out[:900] + NOTXT, textish
+    except Exception as e:
+        logging.warning("prompt translate fail %s", e)
+        return p + NOTXT, textish
+
+def gen_image(prompt, size=1024):
+    q = "?width=%d&height=%d&nologo=true&seed=%d" % (size, size, random.randint(1, 10**6))
+    if KEY:
+        for m in IMG_CHAIN:
+            if cooling(m): continue
+            try:
+                d, ct = _open(GEN_IMG + urllib.parse.quote(prompt) + q + "&model=" + urllib.parse.quote(m, safe="/"), None, KEY, 120, False, 2)
+                if "image" in ct: logging.info("IMAGE via %s", m); return d, m
+                logging.warning("IMG %s not an image (%s)", m, ct)
+            except Exception as e:
+                logging.warning("IMG fail %s: %s", m, e); cool(m, 600)
+    d, ct = _open(ANON_IMG + urllib.parse.quote(prompt) + q, None, None, 120, True)
+    if "image" not in ct: raise RuntimeError("not an image")
+    logging.info("IMAGE via anonymous"); return d, "anonymous"
+
+# ---------- handlers ----------
+async def start(u: Update, c: ContextTypes.DEFAULT_TYPE):
+    await u.message.reply_text("هلا! اني بوت ذكاء اصطناعي مجاني وأتذكر محادثتنا.\n"
+        "اكتب اي رسالة وراح اجاوبك.\nلتوليد صورة: /imagine وصف الصورة (او اكتب: صمم لي صورة ...)\n"
+        "ملاحظة: نماذج الصور ما تكتب عربي صح داخل الصورة، فاطلب الصورة بدون كتابة.\n/forget لمسح ذاكرتي عنك")
+
+async def forget(u: Update, c: ContextTypes.DEFAULT_TYPE):
+    with _mlock: MEM.pop(str(u.effective_chat.id), None)
+    touch(); await u.message.reply_text("تم مسح الذاكرة.")
+
+async def imagine(u: Update, c: ContextTypes.DEFAULT_TYPE):
+    p = " ".join(c.args).strip()
+    if not p:
+        await u.message.reply_text("اكتب وصف الصورة بعد الامر، مثلا:\n/imagine منظر غروب على نهر دجلة"); return
+    await c.bot.send_chat_action(u.effective_chat.id, "upload_photo")
+    msg = await u.message.reply_text("جاري توليد الصورة...")
+    try:
+        ep, textish = await asyncio.to_thread(img_prompt, p)
+        data, model = await asyncio.to_thread(gen_image, ep)
+        cap = p[:150]
+        if textish: cap += "\n\nملاحظة: سويتها بدون كتابة لان النماذج تخربط الحروف العربية. ضيف النص بعدين بتطبيق تصميم."
+        await u.message.reply_photo(io.BytesIO(data), caption=cap)
+        logging.info("IMAGINE ok (%d bytes) via %s", len(data), model)
+        await msg.delete()
+    except Exception as e:
+        logging.warning("IMAGINE fail %s", e)
+        await msg.edit_text("تعذر توليد الصورة الان، جرب مرة ثانية بعد شوي.")
+
+AR_VERB = r"(?:صمم|صممي|ارسم|ارسمي|ولد|ولّد|انشئ|أنشئ|اعمل|سوي|سوّي|اصنع|جهز|اريد|أريد|ابي|ابغى|ابغي|اعطني|أعطني|جيب|هات|عايز)"
+AR_NOUN = r"(?:صورة|صوره|رسمة|رسمه|لوحة|لوحه|تصميم|شعار|لوغو|بوستر)"
+EN_NOUN = r"(?:image|picture|photo|drawing|logo|illustration|portrait|poster|wallpaper)"
+
+def wants_image(t):
+    t = t.strip()
+    if re.search(r"(?:^|\s)(?:ارسم|ارسمي|draw|paint)\b", t, re.I): return True
+    if re.search(AR_VERB + r"\s*(?:لي|لى|ل)?\s*(?:\S+\s+){0,2}?" + AR_NOUN, t): return True
+    if re.match(r"\s*" + AR_NOUN + r"\b", t) and len(t) > 12: return True
+    if re.search(r"\b(?:generate|create|make|design|imagine|show)\b[^.?!]{0,20}\b" + EN_NOUN, t, re.I): return True
+    return False
+
+
+# ---------- website builder (static sites on GitHub Pages) ----------
+SITES_TOKEN = os.environ.get("GH_SITES_TOKEN", "").strip(); SITES_REPO = os.environ.get("GH_SITES_REPO", "").strip()
+SITES_BASE = os.environ.get("SITES_BASE", "https://hdphotobot-iq.github.io/sites/")
+SITE_CHAIN = ["deepseek/deepseek-v4.1-flash", "z-ai/glm-5.3", "nvidia/nemotron-3-ultra"]
+SITE_NOUN = r"(?:موقع|مواقع|صفحة\s*ويب|صفحه\s*ويب|صفحة هبوط|صفحه هبوط|لاندنج|website|web\s*site|web\s*page|landing\s*page)"
+SITE_VERB = r"(?:انشئ|أنشئ|انشاء|إنشاء|اعمل|سوي|سوّي|صمم|صمّم|ابني|ابنِ|بناء|برمج|جهز|اريد|أريد|ابي|ابغى|ابغي|اعطني|create|build|make|design|generate|develop)"
+DYN = re.compile(r"(?:قاعدة بيانات|قواعد بيانات|تسجيل دخول|تسجيل الدخول|حسابات المستخدمين|لوحة تحكم|بوابة دفع|دفع الكتروني|سلة شراء|database|backend|login system|user accounts|admin panel|payment|checkout|php|node\.?js|wordpress)", re.I)
+EDIT = re.compile(r"(?:عدل|عدّل|غير|غيّر|بدل|بدّل|اضف|أضف|احذف|حسن|حسّن|خلي|edit|change|modify|update|add|remove)", re.I)
+
+def wants_site(t):
+    return bool(re.search(SITE_VERB + r"[^.?!\n]{0,40}?" + SITE_NOUN, t, re.I) or re.search(r"^\s*" + SITE_NOUN, t, re.I) and len(t) > 12)
+
+def wants_site_edit(t, um):
+    return bool(um.get("site")) and bool(EDIT.search(t)) and bool(re.search(r"(?:موقع|الموقع|الصفحة|الصفحه|site|page)", t, re.I))
+
+SITE_SYS = ("You are an expert web designer. Output ONLY one complete, self-contained HTML file (<!DOCTYPE html> ... </html>) with inline CSS and JS, no markdown, no explanations. "
+    "Requirements: modern professional design, responsive (mobile first), smooth gradients, good spacing and typography, hero section, several content sections, call to action, footer. "
+    "If the user writes Arabic, build in Arabic with dir=\"rtl\" lang=\"ar\" and use Google Fonts Cairo or Tajawal; write real, relevant Arabic copy (no lorem ipsum). "
+    "Use no external images or libraries (use CSS gradients, inline SVG, emoji icons). Include small helpful JS (menu toggle, smooth scroll, simple animations). Static site only: no backend. "
+    "Make forms (if any) front-end only with mailto: or a friendly message.")
+
+def _strip_html(a):
+    m = re.search(r"```(?:html)?\s*(.*?)```", a, re.S | re.I)
+    if m and "<html" in m.group(1).lower(): a = m.group(1)
+    i = a.lower().find("<!doctype")
+    if i < 0: i = a.lower().find("<html")
+    if i > 0: a = a[i:]
+    j = a.lower().rfind("</html>")
+    if j > 0: a = a[:j + 7]
+    return a.strip()
+
+def build_site_html(request, prev=None):
+    msgs = [{"role": "system", "content": SITE_SYS}]
+    if prev: msgs.append({"role": "user", "content": "Current site HTML:\n" + prev[:60000] + "\n\nApply this change and return the full updated HTML only:\n" + request})
+    else: msgs.append({"role": "user", "content": request})
+    last = RuntimeError("no model")
+    cands = [m for m in SITE_CHAIN if not cooling(m)] + [None]
+    for m in cands:
+        try:
+            a = llm(msgs, m, 170, 14000) if m else llm(msgs, None)
+            h = _strip_html(a)
+            logging.info("SITE gen %s: %d chars, closed=%s", m, len(h), "</html>" in h.lower())
+            if "</html>" in h.lower() and len(h) > 1500: return h
+            last = RuntimeError("incomplete html (%d chars) via %s" % (len(h), m))
+        except Exception as e:
+            last = e; logging.warning("SITE gen fail %s: %s", m, str(e)[:150])
+            if m: cool(m, 1200 if "balance" in str(e) else 180)
+    raise last
+
+def _sgh(method, path, body=None):
+    req = urllib.request.Request("https://api.github.com/repos/%s/contents/%s" % (SITES_REPO, path),
+        data=json.dumps(body).encode() if body else None, method=method,
+        headers={"Authorization": "Bearer " + SITES_TOKEN, "Accept": "application/vnd.github+json", "User-Agent": "aibot"})
+    with urllib.request.urlopen(req, timeout=40) as r: return json.loads(r.read())
+
+def site_publish(slug, html):
+    path = "sites/%s/index.html" % slug if False else "%s/index.html" % slug
+    sha = None
+    try: sha = _sgh("GET", path)["sha"]
+    except urllib.error.HTTPError as e:
+        if e.code != 404: raise
+    b = {"message": "site " + slug, "content": base64.b64encode(html.encode()).decode()}
+    if sha: b["sha"] = sha
+    _sgh("PUT", path, b)
+    url = SITES_BASE + slug + "/"
+    live = False
+    for _ in range(24):
+        time.sleep(6)
+        try:
+            with urllib.request.urlopen(urllib.request.Request(url + "?t=%d" % time.time(), headers=UA), timeout=20) as r:
+                body = r.read(200000).decode("utf-8", "ignore")
+                if r.status == 200 and ("</html>" in body.lower()) and (not sha or len(body) > 0): live = True; break
+        except Exception: pass
+    return url, live
+
+def site_current(slug):
+    r = _sgh("GET", "%s/index.html" % slug)
+    return base64.b64decode(r["content"]).decode("utf-8", "ignore")
+
+async def make_site(u, c, t, um, edit=False):
+    cid = u.effective_chat.id
+    if not (SITES_TOKEN and SITES_REPO):
+        await u.message.reply_text("خدمة بناء المواقع مو مفعلة حاليا."); return
+    if DYN.search(t) and not edit:
+        await u.message.reply_text("اقدر ابني مواقع ثابتة فقط (واجهة وصفحات، بدون قاعدة بيانات او تسجيل دخول او دفع). "
+                                   "اذا تريد اسوي لك النسخة الثابتة (التصميم والمحتوى) اكتب: سوي نسخة ثابتة، او وصف موقعك بدون هذي الميزات.")
+        return
+    msg = await u.message.reply_text("جاري بناء الموقع ورفعه... ياخذ من دقيقة الى ثلاث دقائق.")
+    try:
+        await c.bot.send_chat_action(cid, "typing")
+        if edit:
+            slug = um["site"]
+            prev = await asyncio.to_thread(site_current, slug)
+            html = await asyncio.to_thread(build_site_html, t, prev)
+        else:
+            slug = "s" + "".join(random.choice("abcdefghjkmnpqrstuvwxyz23456789") for _ in range(7))
+            html = await asyncio.to_thread(build_site_html, t)
+        url, live = await asyncio.to_thread(site_publish, slug, html)
+        um["site"] = slug; um["hist"].append({"role": "user", "content": t}); um["hist"].append({"role": "assistant", "content": "[تم بناء الموقع: %s]" % url}); touch()
+        txt = ("تم %s الموقع:\n%s" % ("تعديل" if edit else "انشاء", url)) + ("" if live else "\n(اذا ما فتح، انتظر دقيقة لان الاستضافة تحتاج وقت للنشر)")
+        txt += "\n\nملاحظة: موقع ثابت (HTML) وعلى رابط عام. اكتب لي: عدل الموقع ... وراح اعدله."
+        await msg.edit_text(txt)
+        logging.info("SITE ok %s live=%s bytes=%d", url, live, len(html))
+    except Exception as e:
+        logging.warning("SITE fail %s", str(e)[:200])
+        await msg.edit_text("تعذر بناء الموقع الان، جرب مرة ثانية بعد شوي.")
+
+SUMMARIZE = ("Update the memory notes about this user. Current notes:\n{facts}\n\nNew messages:\n{msgs}\n\n"
+             "Return the updated notes only: short bullet list of durable facts (name, preferences, projects, language, ongoing topics). Max 1200 characters.")
+
+def compress(cid):
+    u = user_mem(cid)
+    if len(u["hist"]) < 20: return
+    old = u["hist"][:10]
+    txt = "\n".join("%s: %s" % (m["role"], m["content"][:400]) for m in old)
+    try:
+        f = llm_chain([{"role": "user", "content": SUMMARIZE.format(facts=u["facts"] or "(none)", msgs=txt)}], 60, CHEAP)[0]
+        u["facts"] = f[:1500]
+    except Exception as e:
+        logging.warning("compress fail %s", e)
+    del u["hist"][:10]; touch()
+
+async def chat(u: Update, c: ContextTypes.DEFAULT_TYPE):
+    t = (u.message.text or "").strip()
+    if not t: return
+    cid = u.effective_chat.id
+    um = user_mem(cid)
+    if wants_site_edit(t, um): return await make_site(u, c, t, um, True)
+    if wants_site(t): return await make_site(u, c, t, um)
+    if wants_image(t):
+        c.args = [t]
+        return await imagine(u, c)
+    um["hist"].append({"role": "user", "content": t}); touch()
+    await c.bot.send_chat_action(cid, "typing")
+    try:
+        sysm = SYS + ("\n\nKnown about the user:\n" + um["facts"] if um["facts"] else "")
+        msgs = [{"role": "system", "content": sysm}] + um["hist"][-14:]
+        ans, model = await asyncio.to_thread(llm_chain, msgs, 90)
+        um["hist"].append({"role": "assistant", "content": ans}); touch()
+        for i in range(0, len(ans), 4000):
+            await u.message.reply_text(ans[i:i + 4000])
+        logging.info("CHAT ok via %s, hist=%d facts=%d", model, len(um["hist"]), len(um["facts"]))
+        asyncio.get_running_loop().run_in_executor(None, compress, cid)
+    except Exception as e:
+        logging.warning("CHAT fail %s", e)
+        if um["hist"] and um["hist"][-1]["role"] == "user": um["hist"].pop()
+        await u.message.reply_text("خدمة الذكاء الاصطناعي المجانية مضغوطة حاليا، ارسل رسالتك مرة ثانية بعد دقيقة.")
+
+def selftest():
+    if not KEY: return
+    for m in CHAIN:
+        t0 = time.time()
+        try:
+            a = llm([{"role": "user", "content": "Reply with the single word: ok"}], m, 60)
+            logging.info("MODELTEST %s OK %.1fs %r", m, time.time() - t0, a[:60])
+        except Exception as e: logging.warning("MODELTEST %s FAIL %.1fs %s", m, time.time() - t0, e)
+    t0 = time.time()
+    try:
+        d, mm = gen_image("a red apple on a table, studio light", 512); logging.info("IMGTEST OK %s %d bytes %.1fs", mm, len(d), time.time() - t0)
+    except Exception as e: logging.warning("IMGTEST FAIL %s", e)
+
+def sitetest():
+    try:
+        t0 = time.time()
+        h = build_site_html("انشئ موقع احترافي لشركة امن سيبراني عراقية اسمها (درع) يعرض الخدمات والفحص الامني والتواصل")
+        logging.info("SITETEST html %d chars in %.0fs", len(h), time.time() - t0)
+        url, live = site_publish("demo-cyber", h)
+        logging.info("SITETEST url=%s live=%s total=%.0fs", url, live, time.time() - t0)
+    except Exception as e: logging.warning("SITETEST FAIL %s", str(e)[:300])
+
+def main():
+    mem_load()
+    threading.Thread(target=mem_loop, daemon=True).start()
+    if os.environ.get("SELFTEST", "0") == "1": threading.Thread(target=selftest, daemon=True).start()
+    if os.environ.get("SITETEST") == "1": threading.Thread(target=sitetest, daemon=True).start()
+    marker = os.path.join(DATA, "marker.txt")
+    logging.info("MARKER %s", ("exists since " + open(marker).read().strip()) if os.path.exists(marker) else "new")
+    if not os.path.exists(marker): open(marker, "w").write(time.strftime("%Y-%m-%d %H:%M:%S"))
+    app = ApplicationBuilder().token(TOKEN).concurrent_updates(True).build()
+    async def on_err(u, c): logging.warning("handler error: %s", c.error)
+    app.add_error_handler(on_err)
+    app.add_handler(CommandHandler("start", start))
+    app.add_handler(CommandHandler("imagine", imagine))
+    app.add_handler(CommandHandler("forget", forget))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, chat))
+    logging.info("AIBOT starting")
+    app.run_polling(drop_pending_updates=False)
+
+if __name__ == "__main__":
+    main()
