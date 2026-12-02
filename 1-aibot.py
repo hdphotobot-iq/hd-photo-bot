@@ -13,14 +13,18 @@ HIST = {}
 import threading, time, re
 _locks = {"txt": threading.Lock(), "img": threading.Lock()}
 _last = {"txt": 0.0, "img": 0.0}
+KIMI = os.environ.get("KIMI_MODEL", "moonshotai/kimi-k3.1-pro")
+TXT_ANON = "https://text.pollinations.ai/openai"
+IMG_ANON = "https://image.pollinations.ai/prompt/"
 GAP = 1.0 if KEY else 46.0  # anonymous free tier: 1 request / 45 s / IP
 
-def _call(kind, make_req, timeout, want_image=False):
+def _call(kind, make_req, timeout, want_image=False, gap=None):
+    gap = GAP if gap is None else gap
     """Serialize calls per kind and respect the free-tier limit; retry on 402/503."""
     last = None
     for attempt in range(4):
         with _locks[kind]:
-            wait = _last[kind] + GAP - time.time()
+            wait = _last[kind] + gap - time.time()
             if wait > 0: time.sleep(wait)
             try:
                 with urllib.request.urlopen(make_req(), timeout=timeout) as r:
@@ -36,22 +40,24 @@ def _call(kind, make_req, timeout, want_image=False):
                 logging.warning("%s HTTP %s retry-after=%s", kind, e.code, m.group(1) if m else "-")
                 last = e
                 if e.code not in (402, 429, 503): raise
-                if m and e.code != 503: _last[kind] = time.time() + int(m.group(1)) - GAP + 1
+                if m and e.code != 503: _last[kind] = time.time() + int(m.group(1)) - gap + 1
             except Exception as e:
                 _last[kind] = time.time(); last = e; logging.warning("%s err %s", kind, e)
     raise last
 
-def _post(messages, model="openai-fast", timeout=60):
+def _post(messages, model="openai-fast", timeout=60, anon=False):
+    use = KEY and not anon
     def mk():
-        return urllib.request.Request(TXT, data=json.dumps({"model": model, "messages": messages}).encode(),
-                                      headers=dict({"Content-Type": "application/json", "User-Agent": "curl/8.5.0"}, **({"Authorization": "Bearer " + KEY} if KEY else {})))
-    return json.loads(_call("txt", mk, timeout))["choices"][0]["message"]["content"].strip()
+        return urllib.request.Request(TXT_ANON if anon else TXT, data=json.dumps({"model": model, "messages": messages}).encode(),
+                                      headers=dict({"Content-Type": "application/json", "User-Agent": "curl/8.5.0"}, **({"Authorization": "Bearer " + KEY} if use else {})))
+    return json.loads(_call("txt", mk, timeout, gap=(46.0 if anon else None)))["choices"][0]["message"]["content"].strip()
 
-def _img(prompt):
+def _img(prompt, anon=False):
+    use = KEY and not anon
     def mk():
-        url = IMG + urllib.parse.quote(prompt) + "?width=1024&height=1024&nologo=true&seed=%d" % random.randint(1, 10**6)
-        return urllib.request.Request(url, headers=dict({"User-Agent": "curl/8.5.0"}, **({"Authorization": "Bearer " + KEY} if KEY else {})))
-    return _call("img", mk, 120, want_image=True)
+        url = (IMG_ANON if anon else IMG) + urllib.parse.quote(prompt) + "?width=1024&height=1024&nologo=true&seed=%d" % random.randint(1, 10**6)
+        return urllib.request.Request(url, headers=dict({"User-Agent": "curl/8.5.0"}, **({"Authorization": "Bearer " + KEY} if use else {})))
+    return _call("img", mk, 120, want_image=True, gap=(46.0 if anon else None))
 
 async def start(u: Update, c: ContextTypes.DEFAULT_TYPE):
     await u.message.reply_text("هلا! اني بوت ذكاء اصطناعي مجاني.\n"
@@ -66,7 +72,7 @@ async def imagine(u: Update, c: ContextTypes.DEFAULT_TYPE):
     msg = await u.message.reply_text("جاري توليد الصورة... (قد تاخذ لين دقيقة، الخدمة المجانية تسمح بصورة كل 45 ثانية)")
     for attempt in range(2):
         try:
-            data = await asyncio.to_thread(_img, p)
+            data = await asyncio.to_thread(_img, p, attempt == 1)
             await u.message.reply_photo(io.BytesIO(data), caption=p[:200])
             logging.info("IMAGINE ok (%d bytes)", len(data))
             await msg.delete(); return
@@ -98,7 +104,23 @@ async def chat(u: Update, c: ContextTypes.DEFAULT_TYPE):
     del h[:-8]
     await c.bot.send_chat_action(cid, "typing")
     try:
-        ans = await asyncio.to_thread(_post, [{"role": "system", "content": SYS}] + h)
+        msgs = [{"role": "system", "content": SYS}] + h
+        ans = None
+        if KEY:
+            try:
+                ans = await asyncio.to_thread(_post, msgs, KIMI, 90)
+                logging.info("CHAT via %s", KIMI)
+            except Exception as e:
+                logging.warning("KIMI fail %s, falling back", e)
+        if ans is None and KEY:
+            try:
+                ans = await asyncio.to_thread(_post, msgs)
+                logging.info("CHAT via plain key model")
+            except Exception as e:
+                logging.warning("key plain fail %s, anonymous", e)
+        if ans is None:
+            ans = await asyncio.to_thread(_post, msgs, "openai-fast", 60, True)
+            logging.info("CHAT via anonymous")
         h.append({"role": "assistant", "content": ans}); del h[:-8]
         for i in range(0, len(ans), 4000):
             await u.message.reply_text(ans[i:i + 4000])
