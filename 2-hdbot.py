@@ -1,4 +1,104 @@
 import logging; logging.basicConfig(level=logging.INFO)
+import logging
+from PIL import Image, ImageChops, ImageFilter, ImageEnhance
+
+def _rng(ch, lo, hi):
+    return ch.point(lambda v: 255 if lo <= v <= hi else 0)
+
+def _keep_big(m, frac=0.12):
+    w, h = m.size; px = m.load(); lab = {}; comps = []
+    for y0 in range(h):
+        for x0 in range(w):
+            if px[x0, y0] > 127 and (x0, y0) not in lab:
+                st = [(x0, y0)]; lab[(x0, y0)] = len(comps); pts = []
+                while st:
+                    x, y = st.pop(); pts.append((x, y))
+                    for dx, dy in ((1,0),(-1,0),(0,1),(0,-1)):
+                        n = (x+dx, y+dy)
+                        if 0 <= n[0] < w and 0 <= n[1] < h and px[n] > 127 and n not in lab:
+                            lab[n] = len(comps); st.append(n)
+                comps.append(pts)
+    out = Image.new("L", m.size, 0)
+    if not comps: return out
+    tot = w * h; keep = []
+    for c in comps:
+        a = len(c) / tot
+        edge = any(x in (0, w - 1) or y in (0, h - 1) for x, y in c)
+        if a > 0.2 or (edge and a > 0.02): continue      # big / border-touching = background, not a person's skin
+        keep.append(c)
+    if not keep: return out
+    big = max(len(c) for c in keep); o = out.load()
+    for c in keep:
+        if len(c) >= big * frac:
+            for p in c: o[p] = 255
+    return out
+
+def skin_mask(im, hard=False):
+    """Soft mask of SKIN only: strict skin core, grown into nearby looser skin tones (jaw/neck/shadow),
+    holes closed, dark features (hair, brows, eyes, mustache) and white/pink cloth excluded."""
+    small = im.copy(); small.thumbnail((900, 900))
+    y, cb, cr = small.convert("YCbCr").split()
+    core = ImageChops.multiply(ImageChops.multiply(_rng(cb, 90, 116), _rng(cr, 138, 166)), _rng(y, 70, 235))
+    core = core.filter(ImageFilter.MedianFilter(5)).filter(ImageFilter.MinFilter(5)).filter(ImageFilter.MaxFilter(5))
+    t = core.copy(); t.thumbnail((200, 200))
+    t = _keep_big(t, 0.12).resize(core.size, Image.NEAREST)
+    core = ImageChops.multiply(core, t)
+    loose = ImageChops.multiply(ImageChops.multiply(_rng(cb, 88, 115), _rng(cr, 134, 168)), _rng(y, 45, 240))
+    near = core.filter(ImageFilter.MaxFilter(25))
+    m = ImageChops.lighter(core, ImageChops.multiply(loose, near))
+    m = m.filter(ImageFilter.MaxFilter(21)).filter(ImageFilter.MinFilter(21))      # close holes
+    m = m.filter(ImageFilter.MedianFilter(7))
+    # soft darkness weight: eyebrows / mustache / eyes / hair get little or no lift
+    wgt = y.filter(ImageFilter.GaussianBlur(1)).point(lambda v: 0 if v < 50 else (255 if v > 95 else int((v - 50) * 255 / 45)))
+    m = ImageChops.multiply(m, wgt)
+    if hard: return m
+    return m.filter(ImageFilter.GaussianBlur(3)).resize(im.size, Image.BILINEAR)
+
+def _lum_detail(img, r):
+    y = img.convert("L"); b = y.filter(ImageFilter.GaussianBlur(r))
+    return y, b
+
+def skin_stats(im, mask):
+    """weighted mean (Y, Cb, Cr) of skin"""
+    sm = im.copy(); sm.thumbnail((400, 400)); mm = mask.resize(sm.size)
+    ycc = sm.convert("YCbCr"); out = []
+    wsum = sum(mm.getdata()) or 1
+    for ch in ycc.split():
+        out.append(sum(a * b for a, b in zip(ch.getdata(), mm.getdata())) / wsum)
+    return out
+
+def prettify(im, orig=None, strength=1.0, target_y=170, tex=0.22, smooth=0.85, ref_cb=117, ref_cr=148, tint=0.2):
+    """Fair, even, natural skin (Remini-like): adaptive tonal lift of the skin base to a fair level, gentle
+    smoothing, real detail blended back, chroma moved toward fair pink-beige (not orange). Skin only.
+    No geometry change, no generative model."""
+    import math
+    im = im.convert("RGB"); W, H = im.size
+    mask = skin_mask(im).point(lambda v: int(v * strength))
+    my, mcb, mcr = skin_stats(im, mask)
+    mv = min(max(my, 60), 230)
+    gamma = min(0.95, max(0.52, math.log(target_y / 255.0) / math.log(mv / 255.0)))
+    logging.info("SKIN stats Y=%.0f Cb=%.0f Cr=%.0f gamma=%.2f", my, mcb, mcr, gamma)
+    y, cb, cr = im.convert("YCbCr").split()
+    r = max(4, W // 150)
+    base = y.filter(ImageFilter.GaussianBlur(r))
+    lifted = base.point(lambda v: int(255 * ((v / 255.0) ** gamma)))
+    delta = ImageChops.subtract(lifted, base, 1, 128)
+    delta = Image.composite(delta, Image.new("L", im.size, 128), mask)
+    y2 = ImageChops.add(y, delta, 1, -128)
+    sm = y2.filter(ImageFilter.GaussianBlur(max(1.5, W / 420)))
+    ym = Image.composite(Image.blend(y2, sm, smooth), y2, mask)
+    if orig is not None and tex > 0:
+        o = orig.convert("L").resize(im.size, Image.LANCZOS)
+        rr = max(1.5, W / 900)
+        od = ImageChops.subtract(o, o.filter(ImageFilter.GaussianBlur(rr)), 1, 128)
+        diff = od.point(lambda v: int(128 + (v - 128) * tex))
+        diff = Image.composite(diff, Image.new("L", im.size, 128), mask)
+        ym = ImageChops.add(ym, diff, 1, -128)
+    # shift skin chroma toward fair pink-beige target (keeps relative variation, removes orange/tan cast)
+    dcb = (ref_cb - mcb) * tint; dcr = (ref_cr - mcr) * tint
+    cb2 = Image.composite(cb.point(lambda v: max(0, min(255, int(128 + (v + dcb - 128) * 1.12)))), cb, mask)
+    cr2 = Image.composite(cr.point(lambda v: max(0, min(255, int(128 + (v + dcr - 128) * 1.12)))), cr, mask)
+    return Image.merge("YCbCr", (ym, cb2, cr2)).convert("RGB")
 """Ordered fallback chain of free HF Space enhancers. Each link: fn(src_path)->out_path. GPU links share one ZeroGPU quota."""
 import os, time, logging
 from PIL import Image
@@ -58,10 +158,10 @@ def l_leonel(src):
     return p["path"] if isinstance(p, dict) else p
 
 # IDENTITY-PRESERVING chain: pure super-resolution only, NO face repainting (no CodeFormer/GFPGAN/diffusion).
-def _sr_cpu(space, m):
+def _sr_cpu(space, m, sc=2):
     def f(src):
         s = cap(src, m)
-        r = cl(space).predict([{"image": handle_file(s)}], None, "SRVGG, realesr-general-x4v3.pth", 2, "retinaface_resnet50", 10, False, False, True, api_name="/inference")
+        r = cl(space).predict([{"image": handle_file(s)}], None, "SRVGG, realesr-general-x4v3.pth", sc, "retinaface_resnet50", 10, False, False, True, api_name="/inference")
         for it in r[0]:
             p = it["image"] if isinstance(it, dict) else it
             if isinstance(p, dict): p = p.get("path")
@@ -71,10 +171,10 @@ def _sr_cpu(space, m):
 CHAIN = [
     ("Phips DAT photo upscaler GPU (no face repaint)", "Phips/Upscaler", True, l_phips),
     ("Real-ESRGAN x4 GPU (no face repaint)", "Nick088/Real-ESRGAN_Pytorch", True, l_realesrgan),
-    ("RealESRGAN-general CPU x2 (no face repaint)", "avans06/Image_Face_Upscale_Restoration-GFPGAN-RestoreFormer-CodeFormer-GPEN", False,
-        _sr_cpu("avans06/Image_Face_Upscale_Restoration-GFPGAN-RestoreFormer-CodeFormer-GPEN", 1100)),
+    ("RealESRGAN-general CPU x4 (no face repaint)", "avans06/Image_Face_Upscale_Restoration-GFPGAN-RestoreFormer-CodeFormer-GPEN", False,
+        _sr_cpu("avans06/Image_Face_Upscale_Restoration-GFPGAN-RestoreFormer-CodeFormer-GPEN", 1400, 4)),
     ("RealESRGAN-general CPU x2 mirror", "kiracat/Image_Face_Upscale_Restoration-GFPGAN-RestoreFormer-CodeFormer-GPEN-SERVER-2", False,
-        _sr_cpu("kiracat/Image_Face_Upscale_Restoration-GFPGAN-RestoreFormer-CodeFormer-GPEN-SERVER-2", 1100)),
+        _sr_cpu("kiracat/Image_Face_Upscale_Restoration-GFPGAN-RestoreFormer-CodeFormer-GPEN-SERVER-2", 1400, 2)),
 ]
 _cool = {"gpu": 0.0}
 
@@ -121,7 +221,11 @@ async def handle(u: Update, c: ContextTypes.DEFAULT_TYPE):
                 if not any(n == name and g for n, _, g, _ in CHAIN):
                     await m.reply_text('ℹ️ الخدمة السريعة مشغولة، استخدمت المسار الأبطأ (بحجم أصغر).')
                 prev = f"{d}/prev.jpg"
-                im = Image.open(out).convert("RGB"); w, h = im.size
+                im = Image.open(out).convert("RGB")
+                try:
+                    im = prettify(im, Image.open(src)); logging.info("SKIN v5 applied (adaptive fair tone, skin-only)")
+                except Exception: logging.exception("skin fail")
+                out = f"{d}/final.png"; im.save(out); w, h = im.size
                 s = min(1, 2560 / max(w, h)); im.resize((int(w*s), int(h*s))).save(prev, quality=92)
                 await m.reply_photo(open(prev, "rb"), caption=f"✅ {w}x{h}")
                 await m.reply_document(open(out, "rb"), filename="enhanced.png", caption="الملف الكامل بأعلى جودة")
