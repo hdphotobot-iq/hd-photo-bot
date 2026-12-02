@@ -1,4 +1,29 @@
 import logging; logging.basicConfig(level=logging.INFO)
+from PIL import Image, ImageChops, ImageFilter, ImageEnhance
+
+def _rng(ch, lo, hi):
+    return ch.point(lambda v: 255 if lo <= v <= hi else 0)
+
+def skin_mask(im):
+    """Soft mask of skin-tone pixels (YCbCr rule), cleaned and feathered. PIL only."""
+    small = im.copy(); small.thumbnail((900, 900))
+    y, cb, cr = small.convert("YCbCr").split()
+    m = ImageChops.multiply(ImageChops.multiply(_rng(cb, 85, 128), _rng(cr, 134, 168)), _rng(y, 70, 235))
+    m = m.filter(ImageFilter.MedianFilter(5)).filter(ImageFilter.MinFilter(9)).filter(ImageFilter.MaxFilter(9)).filter(ImageFilter.MaxFilter(3)).filter(ImageFilter.GaussianBlur(5))
+    return m.resize(im.size, Image.BILINEAR)
+
+def prettify(im, strength=1.0):
+    """Subtle skin brightening/evening. Tonal only: no geometry change."""
+    im = im.convert("RGB")
+    mask = skin_mask(im)
+    mask = mask.point(lambda v: int(v * strength))
+    y, cb, cr = im.convert("YCbCr").split()
+    g = 0.82  # lift midtones
+    y2 = y.point(lambda v: int(255 * ((v / 255.0) ** g)))
+    cr2 = cr.point(lambda v: int(128 + (v - 128) * 0.92))   # tone down redness a bit
+    cb2 = cb.point(lambda v: int(128 + (v - 128) * 1.0))
+    adj = Image.merge("YCbCr", (y2, cb2, cr2)).convert("RGB")
+    return Image.composite(adj, im, mask)
 """Ordered fallback chain of free HF Space enhancers. Each link: fn(src_path)->out_path. GPU links share one ZeroGPU quota."""
 import os, time, logging
 from PIL import Image
@@ -33,7 +58,7 @@ def l_finegrain(src):
     return r[1] if isinstance(r, (list, tuple)) else r
 
 def l_phips(src):
-    s = cap(src, 1024)
+    s = cap(src, 1000)
     r = cl("Phips/Upscaler").predict(handle_file(s), "4xRealWebPhoto_v4_dat2", api_name="/upscale_image")
     return r[1]
 
@@ -57,17 +82,24 @@ def l_leonel(src):
     p = r[1] if isinstance(r, (list, tuple)) else r
     return p["path"] if isinstance(p, dict) else p
 
-# (name, space, gpu?, fn)  ordered best-first
+# IDENTITY-PRESERVING chain: pure super-resolution only, NO face repainting (no CodeFormer/GFPGAN/diffusion).
+def _sr_cpu(space, m, sc=2):
+    def f(src):
+        s = cap(src, m)
+        r = cl(space).predict([{"image": handle_file(s)}], None, "SRVGG, realesr-general-x4v3.pth", sc, "retinaface_resnet50", 10, False, False, True, api_name="/inference")
+        for it in r[0]:
+            p = it["image"] if isinstance(it, dict) else it
+            if isinstance(p, dict): p = p.get("path")
+            if p and not any(k in os.path.basename(p) for k in ("_cropped_faces", "_restored_faces", "_cmp")): return p
+        raise RuntimeError("no output")
+    return f
 CHAIN = [
-    ("CodeFormer GPU (faces+bg x4)", "sczhou/CodeFormer", True, l_codeformer),
-    ("Finegrain diffusion enhancer GPU", "finegrain/finegrain-image-enhancer", True, l_finegrain),
-    ("Phips DAT photo upscaler GPU", "Phips/Upscaler", True, l_phips),
-    ("Real-ESRGAN x4 GPU", "Nick088/Real-ESRGAN_Pytorch", True, l_realesrgan),
-    ("CodeFormer+RealESRGAN CPU", "avans06/Image_Face_Upscale_Restoration-GFPGAN-RestoreFormer-CodeFormer-GPEN", False,
-        _combo("avans06/Image_Face_Upscale_Restoration-GFPGAN-RestoreFormer-CodeFormer-GPEN", "CodeFormer.pth", "SRVGG, realesr-general-x4v3.pth", 700)),
-    ("GFPGAN1.4+RealESRGAN CPU (mirror)", "kiracat/Image_Face_Upscale_Restoration-GFPGAN-RestoreFormer-CodeFormer-GPEN-SERVER-2", False,
-        _combo("kiracat/Image_Face_Upscale_Restoration-GFPGAN-RestoreFormer-CodeFormer-GPEN-SERVER-2", "GFPGANv1.4.pth", "SRVGG, realesr-general-x4v3.pth", 700)),
-    ("CodeFormer faces CPU", "leonelhs/CodeFormer", False, l_leonel),
+    ("Phips DAT photo upscaler GPU (no face repaint)", "Phips/Upscaler", True, l_phips),
+    ("Real-ESRGAN x4 GPU (no face repaint)", "Nick088/Real-ESRGAN_Pytorch", True, l_realesrgan),
+    ("RealESRGAN-general CPU x4 (no face repaint)", "avans06/Image_Face_Upscale_Restoration-GFPGAN-RestoreFormer-CodeFormer-GPEN", False,
+        _sr_cpu("avans06/Image_Face_Upscale_Restoration-GFPGAN-RestoreFormer-CodeFormer-GPEN", 1400, 4)),
+    ("RealESRGAN-general CPU x2 mirror", "kiracat/Image_Face_Upscale_Restoration-GFPGAN-RestoreFormer-CodeFormer-GPEN-SERVER-2", False,
+        _sr_cpu("kiracat/Image_Face_Upscale_Restoration-GFPGAN-RestoreFormer-CodeFormer-GPEN-SERVER-2", 1400, 2)),
 ]
 _cool = {"gpu": 0.0}
 
@@ -114,7 +146,11 @@ async def handle(u: Update, c: ContextTypes.DEFAULT_TYPE):
                 if not any(n == name and g for n, _, g, _ in CHAIN):
                     await m.reply_text('ℹ️ الخدمة السريعة مشغولة، استخدمت المسار الأبطأ (بحجم أصغر).')
                 prev = f"{d}/prev.jpg"
-                im = Image.open(out).convert("RGB"); w, h = im.size
+                im = Image.open(out).convert("RGB")
+                try:
+                    im = prettify(im); logging.info("SKIN applied")
+                except Exception: logging.exception("skin fail")
+                out = f"{d}/final.png"; im.save(out); w, h = im.size
                 s = min(1, 2560 / max(w, h)); im.resize((int(w*s), int(h*s))).save(prev, quality=92)
                 await m.reply_photo(open(prev, "rb"), caption=f"✅ {w}x{h}")
                 await m.reply_document(open(out, "rb"), filename="enhanced.png", caption="الملف الكامل بأعلى جودة")
