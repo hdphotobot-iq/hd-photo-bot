@@ -19,35 +19,68 @@ def _keep_big(m, frac=0.12):
                 comps.append(pts)
     out = Image.new("L", m.size, 0)
     if not comps: return out
-    big = max(len(c) for c in comps); o = out.load()
+    tot = w * h; keep = []
     for c in comps:
+        a = len(c) / tot
+        edge = any(x in (0, w - 1) or y in (0, h - 1) for x, y in c)
+        if a > 0.2 or (edge and a > 0.02): continue      # big / border-touching = background, not a person's skin
+        keep.append(c)
+    if not keep: return out
+    big = max(len(c) for c in keep); o = out.load()
+    for c in keep:
         if len(c) >= big * frac:
             for p in c: o[p] = 255
     return out
 
-def skin_mask(im):
-    """Soft mask of ALL skin regions (YCbCr rule), specks dropped, feathered. PIL only."""
+def skin_mask(im, hard=False):
+    """Soft mask of SKIN only: strict skin core, grown into nearby looser skin tones (jaw/neck/shadow),
+    holes closed, dark features (hair, brows, eyes, mustache) and white/pink cloth excluded."""
     small = im.copy(); small.thumbnail((900, 900))
     y, cb, cr = small.convert("YCbCr").split()
-    m = ImageChops.multiply(ImageChops.multiply(_rng(cb, 80, 130), _rng(cr, 132, 172)), _rng(y, 40, 240))
-    m = m.filter(ImageFilter.MedianFilter(5)).filter(ImageFilter.MinFilter(5)).filter(ImageFilter.MaxFilter(5))
-    t = m.copy(); t.thumbnail((200, 200))
-    t = _keep_big(t).resize(m.size, Image.NEAREST).filter(ImageFilter.MaxFilter(9))
-    m = ImageChops.multiply(m.filter(ImageFilter.MaxFilter(7)), t).filter(ImageFilter.GaussianBlur(4))
-    return m.resize(im.size, Image.BILINEAR)
+    core = ImageChops.multiply(ImageChops.multiply(_rng(cb, 90, 116), _rng(cr, 138, 166)), _rng(y, 70, 235))
+    core = core.filter(ImageFilter.MedianFilter(5)).filter(ImageFilter.MinFilter(5)).filter(ImageFilter.MaxFilter(5))
+    t = core.copy(); t.thumbnail((200, 200))
+    t = _keep_big(t, 0.12).resize(core.size, Image.NEAREST)
+    core = ImageChops.multiply(core, t)
+    loose = ImageChops.multiply(ImageChops.multiply(_rng(cb, 88, 115), _rng(cr, 134, 168)), _rng(y, 45, 240))
+    near = core.filter(ImageFilter.MaxFilter(25))
+    m = ImageChops.lighter(core, ImageChops.multiply(loose, near))
+    m = m.filter(ImageFilter.MaxFilter(21)).filter(ImageFilter.MinFilter(21))      # close holes
+    m = m.filter(ImageFilter.MedianFilter(7))
+    # soft darkness weight: eyebrows / mustache / eyes / hair get little or no lift
+    wgt = y.filter(ImageFilter.GaussianBlur(1)).point(lambda v: 0 if v < 50 else (255 if v > 95 else int((v - 50) * 255 / 45)))
+    m = ImageChops.multiply(m, wgt)
+    if hard: return m
+    return m.filter(ImageFilter.GaussianBlur(3)).resize(im.size, Image.BILINEAR)
 
-def prettify(im, strength=1.0):
-    """Subtle skin brightening/evening. Tonal only: no geometry change."""
-    im = im.convert("RGB")
-    mask = skin_mask(im)
-    mask = mask.point(lambda v: int(v * strength))
+def _lum_detail(img, r):
+    y = img.convert("L"); b = y.filter(ImageFilter.GaussianBlur(r))
+    return y, b
+
+def prettify(im, orig=None, strength=1.0, gamma=0.72, tex=0.35, smooth=0.55):
+    """Natural fair, even skin: tonal base lift + gentle smoothing + real detail blended back, skin only.
+    No geometry change, no generative model."""
+    im = im.convert("RGB"); W, H = im.size
+    mask = skin_mask(im).point(lambda v: int(v * strength))
     y, cb, cr = im.convert("YCbCr").split()
-    g = 0.68  # lift midtones
-    y2 = y.point(lambda v: int(255 * ((v / 255.0) ** g)))
-    cr2 = cr.point(lambda v: int(128 + (v - 128) * 0.85))   # tone down redness a bit
-    cb2 = cb.point(lambda v: int(128 + (v - 128) * 1.0))
-    adj = Image.merge("YCbCr", (y2, cb2, cr2)).convert("RGB")
-    return Image.composite(adj, im, mask)
+    r = max(4, W // 150)
+    base = y.filter(ImageFilter.GaussianBlur(r))
+    lifted = base.point(lambda v: int(255 * ((v / 255.0) ** gamma)))
+    delta = ImageChops.subtract(lifted, base, 1, 128)
+    delta = Image.composite(delta, Image.new("L", im.size, 128), mask)
+    y2 = ImageChops.add(y, delta, 1, -128)
+    sm = y2.filter(ImageFilter.GaussianBlur(max(1.2, W / 700)))                # even out blotches / noise
+    ym = Image.composite(Image.blend(y2, sm, smooth), y2, mask)
+    if orig is not None and tex > 0:
+        o = orig.convert("L").resize(im.size, Image.LANCZOS)
+        rr = max(1.5, W / 900)
+        od = ImageChops.subtract(o, o.filter(ImageFilter.GaussianBlur(rr)), 1, 128)
+        diff = od.point(lambda v: int(128 + (v - 128) * tex))
+        diff = Image.composite(diff, Image.new("L", im.size, 128), mask)
+        ym = ImageChops.add(ym, diff, 1, -128)
+    cr2 = Image.composite(cr.point(lambda v: max(0, min(255, int(128 + (v - 128) * 1.12)))), cr, mask)   # keep warmth, avoid washed look
+    cb2 = Image.composite(cb.point(lambda v: max(0, v - 5)), cb, mask)
+    return Image.merge("YCbCr", (ym, cb2, cr2)).convert("RGB")
 """Ordered fallback chain of free HF Space enhancers. Each link: fn(src_path)->out_path. GPU links share one ZeroGPU quota."""
 import os, time, logging
 from PIL import Image
@@ -172,7 +205,7 @@ async def handle(u: Update, c: ContextTypes.DEFAULT_TYPE):
                 prev = f"{d}/prev.jpg"
                 im = Image.open(out).convert("RGB")
                 try:
-                    im = prettify(im); logging.info("SKIN applied")
+                    im = prettify(im, Image.open(src)); logging.info("SKIN v3 applied (skin-only, texture kept)")
                 except Exception: logging.exception("skin fail")
                 out = f"{d}/final.png"; im.save(out); w, h = im.size
                 s = min(1, 2560 / max(w, h)); im.resize((int(w*s), int(h*s))).save(prev, quality=92)
