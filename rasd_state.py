@@ -145,6 +145,7 @@ class Store:
                 have = sum(1 for row in self.db.execute('PRAGMA table_info(person)') if row[1] == 'clone')
             if not have:
                 self.db.execute('ALTER TABLE person ADD COLUMN clone SMALLINT DEFAULT 0')
+            self.db.execute('CREATE TABLE IF NOT EXISTS rasd_clone_pending (username TEXT PRIMARY KEY)')
         except Exception:
             pass
 
@@ -157,6 +158,29 @@ class Store:
         rows = ','.join(['(?)'] * len(ids))
         self.db.execute('INSERT INTO person(uid) VALUES ' + rows + ' ON CONFLICT(uid) DO NOTHING', tuple(ids))
         return self.scalar('SELECT count(*) FROM person') - before
+
+    def clone_pending(self, username, enabled):
+        name=(username or '').lower()
+        if not re.fullmatch(r'[a-zA-Z0-9_]{1,32}', name): raise Invalid('اسم المستخدم غير صالح.')
+        if enabled:
+            self.db.execute('INSERT INTO rasd_clone_pending(username) VALUES(?) ON CONFLICT(username) DO NOTHING',(name,))
+        else:
+            self.db.execute('DELETE FROM rasd_clone_pending WHERE username=?',(name,))
+        return name
+
+    def pending_clones(self):
+        return tuple(x[0] for x in self.db.execute('SELECT username FROM rasd_clone_pending ORDER BY username'))
+
+    def claim_pending_clone(self, uid, username):
+        """A grant made before the account ever wrote takes effect the first time it does."""
+        name=(username or '').lower()
+        if not name or not valid_id(uid): return False
+        if self.db.execute('SELECT 1 FROM rasd_clone_pending WHERE username=?',(name,)).fetchone() is None: return False
+        with self.write():
+            self.db.execute('INSERT INTO person(uid) VALUES(?) ON CONFLICT(uid) DO NOTHING',(uid,))
+            self.db.execute('UPDATE person SET clone=1 WHERE uid=?',(uid,))
+            self.db.execute('DELETE FROM rasd_clone_pending WHERE username=?',(name,))
+        return True
 
     def opt(self, uid, enabled):
         self.db.execute('UPDATE person SET optin=? WHERE uid=?', (int(enabled), uid))

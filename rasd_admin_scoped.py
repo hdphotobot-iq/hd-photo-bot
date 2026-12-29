@@ -114,9 +114,14 @@ class FirstControlSlice(Admin):
                                        '\nالمسجلين · %d' % total+
                                        '\nكل من وصل البوت يتسجل تلقائياً، والقديمين انسجلوا من ذاكرة البوت.',
                                        [[b('قائمة المستخدمين','users:page:0')],
+                                        [b('🎙 نسخ الأصوات بيوزر','users:cloneuser')],
                                         [b('البحث بالرقم','users:find'),b('الحسابات المحظورة','users:bans')],
                                         [b('تغيير حالة الحظر','users:toggle')]])
             if action=='page': return await self.roster_page(u,parts)
+            if action=='cloneuser':
+                pending=self.store.pending_clones()
+                tail=('\nمعلّق بيوزر · '+', '.join('@'+x for x in pending[:6])) if pending else ''
+                return await self.ask(u,uid,route,'اكتب @يوزر الشخص اللي تريد تفعّل له نسخ الأصوات، حتى لو ما استخدم البوت قبل. نفس الخطوة تلغي التفعيل.'+tail)
             if action=='find': return await self.ask(u,uid,route,'اكتب رقم حساب تليگرام اللي تريد تراجعه.')
             if action=='id':
                 target=self.member(parts[2]); item=self.store.user(target)
@@ -229,12 +234,14 @@ class ScopedLayer:
         except Exception as e:
             logging.warning('Rasd roster backfill unavailable (%s)',type(e).__name__); return 0
 
-    def clone_allowed(self,uid):
-        """Voice cloning is owner-only unless the owner enables it for that account."""
+    def clone_allowed(self,uid,username=None):
+        """Voice cloning is owner-only unless the owner enabled it for that account or its username."""
         board=self.board
         if not board: return True
         if uid==self.owner: return True
-        try: return bool(board.store.user(uid).get('clone'))
+        try:
+            if board.store.user(uid).get('clone'): return True
+            return bool(username and board.store.claim_pending_clone(uid,username))
         except Exception: return False
 
     def recovered(self,key):
@@ -322,7 +329,7 @@ class ScopedLayer:
                         if q: await q.answer()
                         if form and not cancel:
                             pending=board.pending[p.id][0]
-                            allowed=pending in ('gate:add','users:find','prefs:welcome','prefs:max','prefs:quota','voice:find','cast:write') or pending.startswith(('voice:rename:','keys:rename:','keys:add','keys:edit:'))
+                            allowed=pending in ('gate:add','users:find','users:cloneuser','prefs:welcome','prefs:max','prefs:quota','voice:find','cast:write') or pending.startswith(('voice:rename:','keys:rename:','keys:add','keys:edit:'))
                             if not allowed: raise Invalid('الإجراء مو متاح.')
                             await board.input(u,c,p.id,raw)
                         else:

@@ -517,6 +517,26 @@ class Admin:
     def key_preview(self, cfg):
         return '\n'.join('  •  '.join(r) for r in pairs([v['label'] for v in cfg['buttons'] if v['show']])) or 'القائمة فارغة'
 
+    async def clone_grant(self,u,uid,raw):
+        """Grant or revoke voice cloning by @username, even before that account has ever written."""
+        text=(raw or '').strip(); db=self.store; name=None; target=None
+        if re.fullmatch(r'[1-9][0-9]{0,15}', text): target=int(text)
+        else:
+            name=text.lstrip('@').lower()
+            if not re.fullmatch(r'[a-zA-Z0-9_]{1,32}', name): raise Invalid('اكتب @يوزر صحيح أو رقم حساب.')
+            row=db.db.execute('SELECT uid FROM person WHERE username=?',(name,)).fetchone()
+            target=row[0] if row else None
+        if target:
+            if target==self.owner: raise Invalid('حساب المالك مفعّل دائماً.')
+            state=not db.user(target).get('clone')
+            db.change(uid, db.rev, ('تفعيل' if state else 'إلغاء')+' نسخ الأصوات للحساب '+str(target), target=target, field='clone', value=state)
+            return await self.tell(u,('تم تفعيل' if state else 'تم إلغاء')+' نسخ الأصوات للحساب '+str(target)+'.',[],'users')
+        on = name not in db.pending_clones()
+        db.clone_pending(name, on)
+        db.log(uid, ('تفعيل' if on else 'إلغاء')+' نسخ الأصوات باليوزر @'+name)
+        return await self.tell(u,('تم. أول ما يراسل البوت @'+name+' يتفعّل له نسخ الأصوات تلقائياً.') if on
+                                else ('تم إلغاء التفعيل المعلّق لـ @'+name+'.'),[],'users')
+
     async def input(self, u, c, uid, raw):
         self.require_owner_chat(u,uid)
         current = self.pending.get(uid)
@@ -532,6 +552,8 @@ class Admin:
             raise Invalid('انتهت الصلاحية.')
         cfg = deepcopy(self.cfg)
         if scope == 'users':
+            if action == 'cloneuser':
+                return await self.clone_grant(u,uid,raw)
             return await self.menu(u,c,uid, 'users:id:'+str(self.member(raw)))
         if scope == 'prefs':
             if action == 'welcome':
