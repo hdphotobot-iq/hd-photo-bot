@@ -265,6 +265,16 @@ class ScopedLayer:
             return (bytes(data) if data is not None else None, row['txt'])
         except Exception: return (None,None)
 
+    def clone_has(self,vids):
+        """Which of these cloned voices still have their sample in the panel database."""
+        board=self.board
+        vids=[v for v in (vids or ()) if v]
+        if not board or not vids: return set()
+        try:
+            q=','.join('?'*len(vids))
+            return {r['vid'] for r in board.store.db.execute('SELECT vid FROM rasd_clone_sample WHERE vid IN (%s)'%q,tuple(vids))}
+        except Exception: return set()
+
     def clone_drop(self,vid):
         board=self.board
         if not board or not vid: return False
@@ -325,6 +335,13 @@ class ScopedLayer:
         return OFF.get(key)
 
     async def handle(self,u,c):
+        t0=time.time()
+        try: return await self._handle(u,c)
+        finally:
+            dt=time.time()-t0
+            if dt>0.3: logging.info("GATE slow %.2fs", dt)
+
+    async def _handle(self,u,c):
         p=u.effective_user; q=u.callback_query; msg=u.effective_message
         raw=((u.message.text or '').strip() if u.message else '')
         if p and not p.is_bot: self.track(p.id,getattr(p,'username',None))
