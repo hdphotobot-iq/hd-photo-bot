@@ -229,6 +229,28 @@ class ScopedLayer:
         except Exception as e:
             logging.warning('Rasd roster backfill unavailable (%s)',type(e).__name__); return 0
 
+    def recovered(self,key):
+        """True once a one-time recovery has run, so it never repeats."""
+        board=self.board
+        if not board: return True
+        try:
+            board.store.db.execute('CREATE TABLE IF NOT EXISTS rasd_recovery (key TEXT PRIMARY KEY)')
+            return board.store.db.execute('SELECT 1 FROM rasd_recovery WHERE key=?',(key,)).fetchone() is not None
+        except Exception as e:
+            logging.warning('Rasd recovery marker unavailable (%s)',type(e).__name__); return True
+
+    def recover(self,uids,key):
+        """Add recovered ids as legacy rows (unknown dates) and remember that it is done."""
+        board=self.board
+        if not board: return 0
+        try:
+            board.store.db.execute('CREATE TABLE IF NOT EXISTS rasd_recovery (key TEXT PRIMARY KEY)')
+            added=board.store.register_many(uids)
+            board.store.db.execute('INSERT INTO rasd_recovery(key) VALUES(?) ON CONFLICT(key) DO NOTHING',(key,))
+            return added
+        except Exception as e:
+            logging.warning('Rasd recovery unavailable (%s)',type(e).__name__); return 0
+
     def allows(self,key):
         """True unless the panel is managing the keyboard and that button is switched off."""
         board=self.board
