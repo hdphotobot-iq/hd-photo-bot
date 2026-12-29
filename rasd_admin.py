@@ -713,16 +713,17 @@ class Admin:
                 rows = []
                 if target != self.owner:
                     rows.append([b('فك الحظر' if x['banned'] else '🚫 حظر','users:banned:'+arg)])
+                    rows.append([b('إلغاء نسخ الأصوات' if x.get('clone') else '🎙 تفعيل نسخ الأصوات','users:cloneflag:'+arg)])
                 if uid==self.owner and target!=uid:
                     rows.append([b('إلغاء VIP' if x['vip'] else '⭐ منح VIP','users:vipflag:'+arg),
                                  b('إلغاء الإعفاء' if x['exempt'] else 'إعفاء من الاشتراك','users:exempt:'+arg)])
                 name = '@'+x['username'] if x['username'] else 'ماكو اسم مستخدم محفوظ'
                 last = stamp(x['last_at']) if x['last_at'] else 'غير مسجّل'
-                return await page(f'{name}\nرقم الحساب · {target}\nآخر تفاعل · {last}\nالحظر {switch(x["banned"])}\nVIP {switch(x["vip"])}\nإعفاء الاشتراك {switch(x["exempt"])}\nطلبات الصوت المسلّمة اليوم · {db.served(target)}\n\nتأكد من رقم الحساب قبل تعديل الصلاحيات.', rows,'users')
-            field = {'banned':'banned','vipflag':'vip','exempt':'exempt'}[action]
+                return await page(f'{name}\nرقم الحساب · {target}\nآخر تفاعل · {last}\nالحظر {switch(x["banned"])}\nVIP {switch(x["vip"])}\nإعفاء الاشتراك {switch(x["exempt"])}\nنسخ الأصوات {switch(x.get("clone"))}\nطلبات الصوت المسلّمة اليوم · {db.served(target)}\n\nتأكد من رقم الحساب قبل تعديل الصلاحيات.', rows,'users')
+            field = {'banned':'banned','vipflag':'vip','exempt':'exempt','cloneflag':'clone'}[action]
             if target == self.owner:
                 raise Invalid('هذا الحساب أو الإجراء محمي.')
-            name = {'banned':'الحظر','vip':'VIP','exempt':'إعفاء الاشتراك'}[field]
+            name = {'banned':'الحظر','vip':'VIP','exempt':'إعفاء الاشتراك','clone':'نسخ الأصوات'}[field]
             change = ('إلغاء ' if x[field] else 'تفعيل ')+name
             return await self.propose(u,uid,section,change+f' للحساب {target}',change,
                                       target=target,field=field,value=not x[field])

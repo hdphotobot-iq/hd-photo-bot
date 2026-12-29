@@ -86,6 +86,7 @@ class Store:
             """)
             self.db.execute('INSERT OR IGNORE INTO control VALUES(1,?,0,?,?,NULL,NULL,NULL)',
                             (owner, now(), dump(defaults(labels))))
+        self._migrate()
         r = self.control()
         if owner != r['owner']:
             self.db.close()
@@ -135,6 +136,18 @@ class Store:
                 self.db.execute('DELETE FROM audit WHERE ts<?', (t-90*DAY,))
                 self.cleanup_at = t + DAY
 
+    def _migrate(self):
+        """Additive only: an older database gains new columns without touching existing rows."""
+        try:
+            if self.is_pg:
+                have = self.scalar("SELECT count(*) FROM information_schema.columns WHERE table_schema='rasd_admin_v1' AND table_name='person' AND column_name='clone'")
+            else:
+                have = sum(1 for row in self.db.execute('PRAGMA table_info(person)') if row[1] == 'clone')
+            if not have:
+                self.db.execute('ALTER TABLE person ADD COLUMN clone SMALLINT DEFAULT 0')
+        except Exception:
+            pass
+
     def register_many(self, uids):
         """Register ids the bot already remembers. Their real dates are unknown, so they stay NULL."""
         ids = [u for u in dict.fromkeys(uids) if valid_id(u)]
@@ -179,7 +192,7 @@ class Store:
                         raise Invalid('الأدوار القديمة قابلة للإزالة فقط.')
                     self.db.execute("UPDATE person SET role='' WHERE uid=?", (target,))
                 else:
-                    if field not in ('banned', 'vip', 'exempt') or type(value) is not bool:
+                    if field not in ('banned', 'vip', 'exempt', 'clone') or type(value) is not bool:
                         raise Invalid('تعديل هذا الحقل غير متاح.')
                     self.db.execute('INSERT INTO person(uid) VALUES(?) ON CONFLICT(uid) DO NOTHING', (target,))
                     self.db.execute(f'UPDATE person SET {field}=? WHERE uid=?', (int(value), target))

@@ -126,7 +126,7 @@ class FirstControlSlice(Admin):
             if action=='bans':
                 rows=self.store.db.execute('SELECT uid FROM person WHERE banned=1 ORDER BY uid LIMIT 10').fetchall()
                 return await self.tell(u,'الحظر المسجّل · أول ١٠ حسابات',[[b(str(r['uid']),'users:id:'+str(r['uid']))] for r in rows])
-            if action in ('vipflag','exempt'): return await super().menu(u,c,uid,route)
+            if action in ('vipflag','exempt','cloneflag'): return await super().menu(u,c,uid,route)
             if action!='banned' or not self.cfg.get('moderation_enabled'): raise Invalid('فعّل الحظر أولاً أو ارجع للقسم.')
             return await super().menu(u,c,uid,route)
         if route=='prefs:max_legacy':
@@ -228,6 +228,14 @@ class ScopedLayer:
             return added
         except Exception as e:
             logging.warning('Rasd roster backfill unavailable (%s)',type(e).__name__); return 0
+
+    def clone_allowed(self,uid):
+        """Voice cloning is owner-only unless the owner enables it for that account."""
+        board=self.board
+        if not board: return True
+        if uid==self.owner: return True
+        try: return bool(board.store.user(uid).get('clone'))
+        except Exception: return False
 
     def recovered(self,key):
         """True once a one-time recovery has run, so it never repeats."""
