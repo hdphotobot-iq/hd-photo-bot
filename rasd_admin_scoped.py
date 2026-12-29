@@ -404,6 +404,10 @@ class ScopedLayer:
             raise ApplicationHandlerStop
         if off:
             # Owner and members alike: an off button is off. Groups stay quiet, private chats are told why.
+            if private(u) and owner and re.fullmatch(r'@[A-Za-z0-9_]{3,32}', raw or ''):
+                # A bare username from the owner is usually a panel input whose prompt was lost or expired.
+                off=('لتفعيل نسخ الأصوات لهذا اليوزر: /admin ← المستخدمون ← «🎙 نسخ الأصوات بيوزر»، '
+                     'وبعدها اكتب اليوزر مباشرة خلال ٥ دقائق.')
             if q: await q.answer(off,show_alert=True)
             elif private(u) and msg: await msg.reply_text(off,protect_content=True)
             raise ApplicationHandlerStop
