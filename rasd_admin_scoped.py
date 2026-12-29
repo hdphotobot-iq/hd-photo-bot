@@ -244,6 +244,34 @@ class ScopedLayer:
             return bool(username and board.store.claim_pending_clone(uid,username))
         except Exception: return False
 
+    def clone_save(self,vid,data=None,txt=None):
+        """Keep the sample in the panel database so a deploy cannot delete it."""
+        board=self.board
+        if not board or not vid: return False
+        try:
+            board.store.db.execute('CREATE TABLE IF NOT EXISTS rasd_clone_sample (vid TEXT PRIMARY KEY, data BYTEA, txt TEXT)')
+            board.store.db.execute('INSERT INTO rasd_clone_sample(vid,data,txt) VALUES(?,?,?) ON CONFLICT(vid) DO UPDATE SET data=coalesce(excluded.data,rasd_clone_sample.data), txt=coalesce(excluded.txt,rasd_clone_sample.txt)',(vid,data,txt))
+            return True
+        except Exception as e:
+            logging.warning('Rasd clone store unavailable (%s)',type(e).__name__); return False
+
+    def clone_load(self,vid):
+        board=self.board
+        if not board or not vid: return (None,None)
+        try:
+            row=board.store.db.execute('SELECT data,txt FROM rasd_clone_sample WHERE vid=?',(vid,)).fetchone()
+            if not row: return (None,None)
+            data=row['data']
+            return (bytes(data) if data is not None else None, row['txt'])
+        except Exception: return (None,None)
+
+    def clone_drop(self,vid):
+        board=self.board
+        if not board or not vid: return False
+        try:
+            board.store.db.execute('DELETE FROM rasd_clone_sample WHERE vid=?',(vid,)); return True
+        except Exception: return False
+
     def recovered(self,key):
         """True once a one-time recovery has run, so it never repeats."""
         board=self.board
