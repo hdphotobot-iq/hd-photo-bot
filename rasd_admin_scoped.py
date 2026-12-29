@@ -308,7 +308,8 @@ class ScopedLayer:
         form=bool(original and isinstance(original.text,str) and original.text.startswith(PROMPT)
                   and original.from_user and original.from_user.id==c.bot.id and owner and board and p.id in board.pending)
         cancel=bool(cmd=='cancel' and owner and board and (p.id in board.pending or p.id in board.drafts))
-        admin=cmd=='admin' or cmd.startswith('admin_') or data.startswith((PREFIX,'ca:')) or form or cancel
+        pending=bool(owner and board and not cmd and raw and p.id in board.pending)
+        admin=cmd=='admin' or cmd.startswith('admin_') or data.startswith((PREFIX,'ca:')) or form or cancel or pending
         if admin:
             try:
                 if not owner:
@@ -327,7 +328,7 @@ class ScopedLayer:
                         if not state or (state['owner'],state['rev']) != (p.id,board.store.rev):
                             raise RuntimeError('Admin snapshot is not authoritative')
                         if q: await q.answer()
-                        if form and not cancel:
+                        if (form or pending) and not cancel:
                             pending=board.pending[p.id][0]
                             allowed=pending in ('gate:add','users:find','users:cloneuser','prefs:welcome','prefs:max','prefs:quota','voice:find','cast:write') or pending.startswith(('voice:rename:','keys:rename:','keys:add','keys:edit:'))
                             if not allowed: raise Invalid('الإجراء مو متاح.')

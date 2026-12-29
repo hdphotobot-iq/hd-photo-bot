@@ -544,7 +544,9 @@ class Admin:
         if not current or current[2] < time.monotonic() or current[3] != self.store.rev:
             self.pending.pop(uid, None)
             raise Invalid('انتهت مهلة الإدخال. افتح القسم مرة ثانية.')
-        if not reply or reply.message_id != current[1] or not raw:
+        if not raw:
+            raise Invalid('اكتب القيمة، أو اضغط /cancel.')
+        if reply is not None and reply.message_id != current[1]:
             raise Invalid('اضغط رد على رسالة الإدخال نفسها، أو اضغط /cancel.')
         self.pending.pop(uid, None)
         scope, action, *extra = current[0].split(':')
