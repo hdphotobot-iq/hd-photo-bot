@@ -14,6 +14,12 @@ from rasd_state import valid_id, now
 
 CMD={'start','imagine','forget','status','tasks','export','project','voice','say','endtts'}
 LEGACY_CB=('m:','v:','p:','u:','t:')
+# A button that is off turns off its whole function: its keyboard entry, its label, every command
+# and callback under it, and the plain-text route into it. It is not only a display toggle.
+GATED=('tts','model','mode')
+OFF={'tts':'🔊 تحويل النص لكلام متوقّف حالياً من لوحة الإدارة.',
+     'model':'🤖 الذكاء الاصطناعي متوقّف حالياً من لوحة الإدارة.',
+     'mode':'⚡ تغيير الوضع متوقّف حالياً من لوحة الإدارة.'}
 PREF_ROUTES={'prefs:maintenance','prefs:welcome','prefs:max','prefs:quota'}
 
 class FirstControlSlice(Admin):
@@ -166,7 +172,39 @@ class FirstControlSlice(Admin):
         return await super().propose(u,uid,scope,summary,event,**changes)
 
 class ScopedLayer:
-    def __init__(self,owner,board,legacy_keyboard): self.owner,self.board,self.legacy_keyboard=owner,board,legacy_keyboard; self._tts_received=set()
+    def __init__(self,owner,board,legacy_keyboard,route=None):
+        self.owner,self.board,self.legacy_keyboard=owner,board,legacy_keyboard
+        self.route=route; self._tts_received=set()
+
+    def allows(self,key):
+        """True unless the panel is managing the keyboard and that button is switched off."""
+        board=self.board
+        if not board: return True
+        cfg=board.cfg
+        if not cfg.get('menus_enabled'): return True
+        item=next((x for x in cfg.get('buttons',()) if x.get('id')==key),None)
+        return bool(item and item.get('show'))
+
+    def disabled(self,u,cmd,data,raw,cfg):
+        """Refusal text when this update belongs to a feature whose button is off, else None."""
+        if not cfg.get('menus_enabled'): return None
+        message=getattr(u,'message',None); key=None
+        if data:
+            if data.startswith('m:'): key='model'
+            elif data.startswith(('v:','p:','u:','t:')): key='tts'
+        elif cmd in ('say','voice','endtts'): key='tts'
+        elif cmd=='imagine': key='model'
+        elif cmd: key=None
+        elif getattr(message,'photo',None): key='model'
+        elif getattr(message,'voice',None) or getattr(message,'audio',None): key='tts'
+        elif raw:
+            key=next((k for k,v in self.board.labels.items() if raw==v),None)
+            if key is None:
+                if any(x.get('label')==raw for x in cfg.get('buttons',())) or raw in cfg.get('retired',()): return None
+                try: key=self.route(u.effective_chat.id) if self.route else 'model'
+                except Exception: key='model'
+        if key not in GATED or self.allows(key): return None
+        return OFF.get(key)
 
     async def handle(self,u,c):
         p=u.effective_user; q=u.callback_query; msg=u.effective_message
@@ -236,12 +274,13 @@ class ScopedLayer:
         cfg=board.cfg
         if cfg.get('activity_enabled',False) and data!=VERIFY:
             board.note('other','entered')  # Named counter only. No chat, user, text or reply content.
+        off=self.disabled(u,cmd,data,raw,cfg)
         gate,maintenance=cfg['gate'],cfg['maintenance']
         moderation=cfg.get('moderation_enabled',False)
         menu=bool(cfg.get('menus_enabled') and (cmd=='start' or (not q and not cmd and raw)))
         voice=bool(cfg.get('voices_enabled') and data.startswith(('v:','p:','u:')) and not data[2:].startswith('clone:'))
         welcome=(cmd=='start' and cfg.get('welcome_override',False))
-        if not (gate or maintenance or moderation or welcome or menu or voice):
+        if not (gate or maintenance or moderation or welcome or menu or voice or off):
             if data==VERIFY: await q.answer('شرط الاشتراك مطفّي. أعد طلبك.'); raise ApplicationHandlerStop
             return  # untouched Update; no user tracking, no receipt, database or provider call
         if maintenance and not owner:
@@ -270,6 +309,11 @@ class ScopedLayer:
                 raise ApplicationHandlerStop
         if data==VERIFY:
             await q.answer('تم التحقق. أعد طلبك الأصلي.' if gate else 'شرط الاشتراك مطفّي.')
+            raise ApplicationHandlerStop
+        if off:
+            # Owner and members alike: an off button is off. Groups stay quiet, private chats are told why.
+            if q: await q.answer(off,show_alert=True)
+            elif private(u) and msg: await msg.reply_text(off,protect_content=True)
             raise ApplicationHandlerStop
         if voice and board.hidden(data[2:]):
             await q.answer('هذا الصوت العام مخفي من القائمة.',show_alert=True)
@@ -345,7 +389,7 @@ class ScopedLayer:
         if not self.board or not self.board.cfg.get('voices_enabled') or str(v.get('id','')).startswith('clone:'): return v
         return dict(v,t=self.board.named(v['id'],v['t']))
 
-def install_scoped(app, *, labels, catalogue, saved, legacy_keyboard, factory=FirstControlSlice.configured):
+def install_scoped(app, *, labels, catalogue, saved, legacy_keyboard, factory=FirstControlSlice.configured, route=None):
     if os.environ.get('RASD_ADMIN_SCOPED_OFFLINE') != '1': return None
     raw=os.environ.get('RASD_OWNER_ID','')
     oid=int(raw) if re.fullmatch(r'[1-9][0-9]{0,15}',raw) else None
@@ -357,6 +401,6 @@ def install_scoped(app, *, labels, catalogue, saved, legacy_keyboard, factory=Fi
             board=factory(labels,catalogue,saved)
         except Exception as e:
             logging.warning('Rasd full-mode policy unavailable (%s)',type(e).__name__)
-    layer=ScopedLayer(oid,board,legacy_keyboard)
+    layer=ScopedLayer(oid,board,legacy_keyboard,route)
     app.add_handler(TypeHandler(Update,layer.handle,block=True),group=-100)
     return layer
