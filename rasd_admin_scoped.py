@@ -6,6 +6,7 @@ from copy import deepcopy
 import logging
 import os
 import re
+import time
 from telegram import Update, InlineKeyboardButton as Key, InlineKeyboardMarkup as Grid, ReplyKeyboardMarkup, ReplyKeyboardRemove
 from telegram.error import TelegramError
 from telegram.ext import TypeHandler, ApplicationHandlerStop
@@ -73,6 +74,24 @@ class FirstControlSlice(Admin):
             self.sending=None
             self.store.log(self.owner,'إذاعة · '+self.outcome)
 
+    async def roster_page(self,u,parts):
+        per=10
+        total=self.store.scalar('SELECT count(*) FROM person')
+        live=self.store.scalar('SELECT count(*) FROM person WHERE first_at IS NOT NULL')
+        pages=max(1,(total+per-1)//per)
+        page=int(parts[2]) if len(parts)>2 and parts[2].isdigit() else 0
+        page=max(0,min(page,pages-1))
+        rows=self.store.db.execute('SELECT uid,username,first_at,last_at FROM person ORDER BY coalesce(last_at,0) DESC, uid LIMIT 10 OFFSET ?',(page*per,)).fetchall()
+        lines=['المستخدمون · %d مسجل · %d معروف نشاطهم بعد التثبيت' % (total,live),'صفحة %d من %d' % (page+1,pages)]
+        for r in rows:
+            when=r['last_at'] or r['first_at']
+            stamp=time.strftime('%Y-%m-%d',time.localtime(when)) if when else 'قديم'
+            lines.append('%s · %s · %s' % (r['uid'],('@'+r['username']) if r['username'] else 'بلا اسم',stamp))
+        nav=[]
+        if page>0: nav.append(b('السابق','users:page:'+str(page-1)))
+        if page+1<pages: nav.append(b('التالي','users:page:'+str(page+1)))
+        return await self.tell(u,'\n'.join(lines),[nav] if nav else [])
+
     async def menu(self,u,c,uid,route):
         self.require_owner_chat(u,uid)
         scope=route.split(':',1)[0]
@@ -90,10 +109,14 @@ class FirstControlSlice(Admin):
                 return await self.propose(u,uid,'users',event+' للحسابات المحددة فقط.',event,new=cfg)
             if not action:
                 live=self.cfg.get('moderation_enabled',False)
+                total=self.store.scalar('SELECT count(*) FROM person')
                 return await self.tell(u,'حظر الحسابات · '+('فعّال' if live else 'مطفّي')+
-                                       '\nتحتاج رقم الحساب. هذا الإصدار ما يجمع الأسماء تلقائياً.',
-                                       [[b('البحث بالرقم','users:find'),b('الحسابات المحظورة','users:bans')],
+                                       '\nالمسجلين · %d' % total+
+                                       '\nكل من وصل البوت يتسجل تلقائياً، والقديمين انسجلوا من ذاكرة البوت.',
+                                       [[b('قائمة المستخدمين','users:page:0')],
+                                        [b('البحث بالرقم','users:find'),b('الحسابات المحظورة','users:bans')],
                                         [b('تغيير حالة الحظر','users:toggle')]])
+            if action=='page': return await self.roster_page(u,parts)
             if action=='find': return await self.ask(u,uid,route,'اكتب رقم حساب تليگرام اللي تريد تراجعه.')
             if action=='id':
                 target=self.member(parts[2]); item=self.store.user(target)
@@ -129,17 +152,24 @@ class FirstControlSlice(Admin):
             return await self.propose(u,uid,scope,event,event,new=cfg)
         if route=='stats':
             recent=self.store.scalar("SELECT coalesce(sum(n),0) FROM telemetry_event WHERE route='other' AND outcome='entered' AND day>=?",(now()//86400-6,))
-            return await self.tell(u,f'محادثات خاصة موجودة بالذاكرة · {self.count_saved()}\n'
+            total=self.store.scalar('SELECT count(*) FROM person')
+            live=self.store.scalar('SELECT count(*) FROM person WHERE first_at IS NOT NULL')
+            return await self.tell(u,f'المسجلين باللوحة · {total}\n'
+                                   f'منهم معروف نشاطهم بعد التثبيت · {live}\n'
+                                   f'محادثات خاصة موجودة بالذاكرة · {self.count_saved()}\n'
                                    f'طلبات مرصودة بلا هوية في آخر سبعة أيام تقويمية UTC · {recent}\n'
-                                   'هذا مو عدّ للأشخاص أو الصوت المسلم. ماكو استرجاع لقياسات قبل التفعيل.',
-                                   [[b('تغيير تفعيل العدّ','stats:scope')]])
+                                   'المسجلين القدامى أرقامهم من ذاكرة البوت وتواريخهم غير معروفة، والعدّ يبدي من التفعيل.',
+                                   [[b('قائمة المستخدمين','users:page:0')],[b('تغيير تفعيل العدّ','stats:scope')]])
         if route=='cast':
             ready=self.cfg.get('broadcast_enabled',False)
             rows=[[b('تغيير التفعيل','cast:scope')]]
             if ready:
                 rows += [[b('إيقاف الباقي','cast:stop')]] if self.sending else [[b('كتابة ومعاينة','cast:write')]]
+            roster=self.store.scalar('SELECT count(*) FROM person WHERE banned=0')
             return await self.tell(u,'الإذاعة النصية · '+('فعّالة' if ready else 'مطفّية')+
-                                   f'\nالمشتركين المتاحين · {len(self.store.recipients())}\n'+self.outcome,rows)
+                                   f'\nالمشتركين المتاحين · {len(self.store.recipients())}'
+                                   f'\nكل المسجلين · {roster}'
+                                   '\nالإرسال للذين اشتركوا فقط. الباقي يبينون بالقائمة بدون إرسال.\n'+self.outcome,rows)
         if scope=='cast':
             if not self.cfg.get('broadcast_enabled'): raise Invalid('خيار الاشتراك بالإذاعة مطفّي.')
             return await super().menu(u,c,uid,route)
@@ -174,7 +204,30 @@ class FirstControlSlice(Admin):
 class ScopedLayer:
     def __init__(self,owner,board,legacy_keyboard,route=None):
         self.owner,self.board,self.legacy_keyboard=owner,board,legacy_keyboard
-        self.route=route; self._tts_received=set()
+        self.route=route; self._tts_received=set(); self._tracked={}
+
+    def track(self,uid,name):
+        """Every real account that reaches the bot is registered, not only private-chat traffic."""
+        board=self.board
+        if not board or not valid_id(uid): return
+        t=now(); last=self._tracked.get(uid)
+        if last is not None and t-last<300: return
+        if len(self._tracked)>4000: self._tracked.clear()
+        self._tracked[uid]=t
+        try: board.store.seen(uid,name)
+        except Exception as e: logging.warning('Rasd roster unavailable (%s)',type(e).__name__)
+
+    def backfill(self,uids):
+        """One-time: register the ids the bot already remembers. Unknown dates stay unknown."""
+        board=self.board
+        if not board: return 0
+        try:
+            if board.store.scalar('SELECT count(*) FROM person')>=5: return 0
+            added=board.store.register_many(uids)
+            if added: logging.info('Rasd roster backfilled %d remembered ids',added)
+            return added
+        except Exception as e:
+            logging.warning('Rasd roster backfill unavailable (%s)',type(e).__name__); return 0
 
     def allows(self,key):
         """True unless the panel is managing the keyboard and that button is switched off."""
@@ -209,6 +262,7 @@ class ScopedLayer:
     async def handle(self,u,c):
         p=u.effective_user; q=u.callback_query; msg=u.effective_message
         raw=((u.message.text or '').strip() if u.message else '')
+        if p and not p.is_bot: self.track(p.id,getattr(p,'username',None))
         words=raw.split(); cmd=words[0][1:].split('@')[0].casefold() if raw.startswith('/') else ''
         data=getattr(q,'data',None); data=data if isinstance(data,str) else ''
         original=u.message.reply_to_message if u.message else None
@@ -389,7 +443,7 @@ class ScopedLayer:
         if not self.board or not self.board.cfg.get('voices_enabled') or str(v.get('id','')).startswith('clone:'): return v
         return dict(v,t=self.board.named(v['id'],v['t']))
 
-def install_scoped(app, *, labels, catalogue, saved, legacy_keyboard, factory=FirstControlSlice.configured, route=None):
+def install_scoped(app, *, labels, catalogue, saved, legacy_keyboard, factory=FirstControlSlice.configured, route=None, roster=None):
     if os.environ.get('RASD_ADMIN_SCOPED_OFFLINE') != '1': return None
     raw=os.environ.get('RASD_OWNER_ID','')
     oid=int(raw) if re.fullmatch(r'[1-9][0-9]{0,15}',raw) else None
@@ -402,5 +456,8 @@ def install_scoped(app, *, labels, catalogue, saved, legacy_keyboard, factory=Fi
         except Exception as e:
             logging.warning('Rasd full-mode policy unavailable (%s)',type(e).__name__)
     layer=ScopedLayer(oid,board,legacy_keyboard,route)
+    if board is not None and roster is not None:
+        try: layer.backfill(roster())
+        except Exception as e: logging.warning('Rasd roster unavailable (%s)',type(e).__name__)
     app.add_handler(TypeHandler(Update,layer.handle,block=True),group=-100)
     return layer

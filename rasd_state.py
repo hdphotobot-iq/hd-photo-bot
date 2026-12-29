@@ -135,6 +135,16 @@ class Store:
                 self.db.execute('DELETE FROM audit WHERE ts<?', (t-90*DAY,))
                 self.cleanup_at = t + DAY
 
+    def register_many(self, uids):
+        """Register ids the bot already remembers. Their real dates are unknown, so they stay NULL."""
+        ids = [u for u in dict.fromkeys(uids) if valid_id(u)]
+        if not ids:
+            return 0
+        before = self.scalar('SELECT count(*) FROM person')
+        rows = ','.join(['(?)'] * len(ids))
+        self.db.execute('INSERT INTO person(uid) VALUES ' + rows + ' ON CONFLICT(uid) DO NOTHING', tuple(ids))
+        return self.scalar('SELECT count(*) FROM person') - before
+
     def opt(self, uid, enabled):
         self.db.execute('UPDATE person SET optin=? WHERE uid=?', (int(enabled), uid))
 
