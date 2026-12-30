@@ -219,8 +219,15 @@ class ScopedLayer:
         if last is not None and t-last<300: return
         if len(self._tracked)>4000: self._tracked.clear()
         self._tracked[uid]=t
-        try: board.store.seen(uid,name)
-        except Exception as e: logging.warning('Rasd roster unavailable (%s)',type(e).__name__)
+        if time.time() < getattr(self,'_roster_skip',0): return   # the database was unreachable a moment ago
+        t0=time.time()
+        try:
+            board.store.seen(uid,name)
+            dt=time.time()-t0
+            if dt>0.3: logging.info('ROSTER slow %.2fs',dt)
+        except Exception as e:
+            self._roster_skip=time.time()+120   # one failed attempt per two minutes, never one per message
+            logging.warning('Rasd roster unavailable (%s)',type(e).__name__)
 
     def backfill(self,uids):
         """One-time: register the ids the bot already remembers. Unknown dates stay unknown."""
