@@ -207,9 +207,9 @@ class FirstControlSlice(Admin):
         return await super().propose(u,uid,scope,summary,event,**changes)
 
 class ScopedLayer:
-    def __init__(self,owner,board,legacy_keyboard,route=None):
+    def __init__(self,owner,board,legacy_keyboard,route=None,voice=None):
         self.owner,self.board,self.legacy_keyboard=owner,board,legacy_keyboard
-        self.route=route; self._tts_received=set(); self._tracked={}
+        self.route=route; self.voice=voice; self._tts_received=set(); self._tracked={}
 
     def track(self,uid,name):
         """Every real account that reaches the bot is registered, not only private-chat traffic."""
@@ -271,6 +271,24 @@ class ScopedLayer:
             data=row['data']
             return (bytes(data) if data is not None else None, row['txt'])
         except Exception: return (None,None)
+
+    def voice_save(self,uid,on,vid=None,title=None):
+        """Voice mode lives in the panel database so a restart cannot drop it."""
+        board=self.board
+        if not board or not valid_id(uid): return False
+        try:
+            board.store.db.execute('CREATE TABLE IF NOT EXISTS rasd_voice_mode (uid TEXT PRIMARY KEY, on_flag INTEGER, vid TEXT, title TEXT)')
+            board.store.db.execute('INSERT INTO rasd_voice_mode(uid,on_flag,vid,title) VALUES(?,?,?,?) ON CONFLICT(uid) DO UPDATE SET on_flag=excluded.on_flag, vid=excluded.vid, title=excluded.title',(str(uid),1 if on else 0,vid,title))
+            return True
+        except Exception as e:
+            logging.warning('Rasd voice state unavailable (%s)',type(e).__name__); return False
+
+    def voice_all(self):
+        board=self.board
+        if not board: return {}
+        try:
+            return {r['uid']:{'on':bool(r['on_flag']),'vid':r['vid'],'title':r['title']} for r in board.store.db.execute('SELECT uid,on_flag,vid,title FROM rasd_voice_mode')}
+        except Exception: return {}
 
     def clone_has(self,vids):
         """Which of these cloned voices still have their sample in the panel database."""
@@ -339,6 +357,7 @@ class ScopedLayer:
                 try: key=self.route(u.effective_chat.id) if self.route else 'model'
                 except Exception: key='model'
         if key not in GATED or self.allows(key): return None
+        self._off_key = key
         return OFF.get(key)
 
     async def handle(self,u,c):
@@ -418,7 +437,7 @@ class ScopedLayer:
         cfg=board.cfg
         if cfg.get('activity_enabled',False) and data!=VERIFY:
             board.note('other','entered')  # Named counter only. No chat, user, text or reply content.
-        off=self.disabled(u,cmd,data,raw,cfg)
+        off=self.disabled(u,cmd,data,raw,cfg); key_off_is_model=(off is not None and getattr(self,'_off_key',None)=='model')
         gate,maintenance=cfg['gate'],cfg['maintenance']
         moderation=cfg.get('moderation_enabled',False)
         menu=bool(cfg.get('menus_enabled') and (cmd=='start' or (not q and not cmd and raw)))
@@ -455,8 +474,16 @@ class ScopedLayer:
             await q.answer('تم التحقق. أعد طلبك الأصلي.' if gate else 'شرط الاشتراك مطفّي.')
             raise ApplicationHandlerStop
         if off:
-            # Owner and members alike: an off button is off. Groups stay quiet, private chats are told why.
-            if private(u) and owner and re.fullmatch(r'@[A-Za-z0-9_]{3,32}', raw or ''):
+            # Owner and members alike: an off button is off.
+            plain=bool(msg and not q and not cmd and raw)
+            hint=bool(private(u) and owner and re.fullmatch(r'@[A-Za-z0-9_]{3,32}', raw or ''))
+            if plain and key_off_is_model and not hint:
+                # Plain text with the AI button off: speak it when voice mode is on, otherwise say nothing at all.
+                try:
+                    if self.voice: await self.voice(u,c)
+                except Exception as e: logging.warning('Rasd voice fallback unavailable (%s)',type(e).__name__)
+                raise ApplicationHandlerStop
+            if hint:
                 # A bare username from the owner is usually a panel input whose prompt was lost or expired.
                 off=('لتفعيل نسخ الأصوات لهذا اليوزر: /admin ← المستخدمون ← «🎙 نسخ الأصوات بيوزر»، '
                      'وبعدها اكتب اليوزر مباشرة خلال ٥ دقائق.')
@@ -537,7 +564,7 @@ class ScopedLayer:
         if not self.board or not self.board.cfg.get('voices_enabled') or str(v.get('id','')).startswith('clone:'): return v
         return dict(v,t=self.board.named(v['id'],v['t']))
 
-def install_scoped(app, *, labels, catalogue, saved, legacy_keyboard, factory=FirstControlSlice.configured, route=None, roster=None):
+def install_scoped(app, *, labels, catalogue, saved, legacy_keyboard, factory=FirstControlSlice.configured, route=None, roster=None, voice=None):
     if os.environ.get('RASD_ADMIN_SCOPED_OFFLINE') != '1': return None
     raw=os.environ.get('RASD_OWNER_ID','')
     oid=int(raw) if re.fullmatch(r'[1-9][0-9]{0,15}',raw) else None
@@ -549,7 +576,7 @@ def install_scoped(app, *, labels, catalogue, saved, legacy_keyboard, factory=Fi
             board=factory(labels,catalogue,saved)
         except Exception as e:
             logging.warning('Rasd full-mode policy unavailable (%s)',type(e).__name__)
-    layer=ScopedLayer(oid,board,legacy_keyboard,route)
+    layer=ScopedLayer(oid,board,legacy_keyboard,route,voice)
     if board is not None and roster is not None:
         try: layer.backfill(roster())
         except Exception as e: logging.warning('Rasd roster unavailable (%s)',type(e).__name__)
